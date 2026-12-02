@@ -1,0 +1,236 @@
+"""Offline pin for the HTTP + worker contract: the scenarios service/verify.py checks live on AWS.
+
+The real FastAPI app, worker and store run against moto; ScriptedModel stands in for OpenAI and an
+in-process invoker stands in for Lambda's async invoke.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import AsyncIterator, Mapping
+from dataclasses import dataclass, field, replace
+from typing import Any
+
+import httpx
+import pytest
+from agents.testing import ScriptedModel, assistant_message, function_call
+
+from agent_runs.adapters.agent import build_agent
+from agent_runs.adapters.http import create_app
+from agent_runs.application.stores import Stores
+from agent_runs.application.worker import Worker, WorkerJob
+from agent_runs.config import Settings
+from agent_runs.runs.model import RunStatus
+from agent_runs.shared.ids import ConversationId, OwnerId, RunId
+
+FAST = Settings(
+    table="t",
+    function_name="f",
+    openai_secret="s",
+    run_budget_s=60,
+    flush_s=0.01,
+    control_s=0.02,
+    poll_s=0.01,
+    poll_max_s=0.05,
+    ping_s=0.3,
+    heartbeat_s=0.05,
+    stale_s=2.5,
+    stale_check_s=0.1,
+)
+
+
+@dataclass
+class Harness:
+    stores: Stores
+    model: ScriptedModel
+    settings: Settings
+    tasks: list[asyncio.Task[RunStatus]] = field(default_factory=list)
+    drop_jobs: bool = False  # simulate a worker that never starts
+    kill_after_s: float | None = None  # simulate a worker killed mid-run
+    client: httpx.AsyncClient = field(init=False)
+
+    async def invoke(self, job: WorkerJob) -> None:
+        assert WorkerJob.from_payload(json.loads(json.dumps(job.to_payload()))) == job  # payload round-trips
+        if self.drop_jobs:
+            return
+        task = asyncio.create_task(self.worker.run(job))
+        self.tasks.append(task)
+        if self.kill_after_s is not None and job.kind == "start":
+            asyncio.get_running_loop().call_later(self.kill_after_s, task.cancel)
+
+    @property
+    def worker(self) -> Worker:
+        return Worker(self.stores, build_agent(self.model), self.settings, self.invoke)
+
+    async def start(self, chat: str, q: str, owner: str = "alice") -> httpx.Response:
+        return await self.client.post(f"/api/chats/{chat}/runs", json={"q": q}, headers={"x-owner": owner})
+
+    async def stream(self, run_id: str, owner: str = "alice", after: int = 0) -> list[dict[str, Any]]:
+        r = await self.client.get(f"/api/runs/{run_id}/stream?after={after}", headers={"x-owner": owner})
+        assert r.status_code == 200, r.text
+        return [json.loads(line[6:]) for line in r.text.splitlines() if line.startswith("data: ")]
+
+    async def wait_for_event(self, run_id: str, kind: str) -> None:
+        """Wait (max 5 s) until the run log holds an event of this kind."""
+        async with asyncio.timeout(5):
+            while not any(e.kind == kind for _, e in await self.stores.log.read(RunId(run_id), 0)):  # noqa: ASYNC110
+                await asyncio.sleep(0.01)
+
+    async def settle(self) -> None:
+        await asyncio.gather(*self.tasks, return_exceptions=True)
+
+
+@pytest.fixture
+async def h(stores: Stores) -> AsyncIterator[Harness]:
+    convs = iter(range(1000))
+
+    async def new_conversation() -> ConversationId:
+        return ConversationId(f"conv_{next(convs)}")
+
+    harness = Harness(stores, ScriptedModel(), FAST)
+
+    async def handle_job(p: Mapping[str, Any]) -> Mapping[str, Any]:
+        return {"status": (await harness.worker.run(WorkerJob.from_payload(p))).value}
+
+    app = create_app(
+        stores=stores,
+        settings=FAST,
+        invoke=harness.invoke,
+        new_conversation=new_conversation,
+        handle_job=handle_job,
+    )
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as client:
+        harness.client = client
+        yield harness
+        await harness.settle()
+
+
+def text(events: list[dict[str, Any]]) -> str:
+    return "".join(e.get("delta", "") for e in events if e["type"] == "text")
+
+
+def slow(seconds: int) -> list[Any]:
+    """A tool call that takes `seconds` (the tool's parameter is an int)."""
+    return [function_call("slow_lookup", {"order_id": "A1", "seconds": seconds}, call_id="c1")]
+
+
+async def test_run_streams_tool_events_and_answer_then_done(h: Harness) -> None:
+    h.model.extend(
+        [
+            [function_call("lookup_order", {"order_id": "A1"}, call_id="c1")],
+            [assistant_message("Order A1 shipped Monday.")],
+        ]
+    )
+    r = await h.start("chat-1", "When did A1 ship?")
+    assert r.status_code == 202
+    events = await h.stream(r.json()["run_id"])
+    assert [e["type"] for e in events if e["type"] != "text"] == ["tool_called", "tool_output", "done"]
+    assert text(events) == "Order A1 shipped Monday."
+    run = await h.stores.runs.get(OwnerId("alice"), RunId(r.json()["run_id"]))
+    assert run.status is RunStatus.COMPLETED
+
+
+async def test_refresh_resumes_from_the_last_seen_event(h: Harness) -> None:
+    h.model.extend([[assistant_message("one two three")]])
+    rid = (await h.start("chat-1", "q")).json()["run_id"]
+    full = await h.stream(rid)
+    assert len(full) >= 2 and full[-1] == {"type": "done"}
+    assert await h.stream(rid, after=1) == full[1:]
+    # reconnecting after the terminal event ends promptly instead of polling to the 14-minute cap
+    async with asyncio.timeout(2):
+        assert await h.stream(rid, after=len(full)) == []
+
+
+async def test_owner_checks(h: Harness) -> None:
+    h.model.extend([[assistant_message("hi")]])
+    rid = (await h.start("chat-1", "q")).json()["run_id"]
+    c = h.client
+    assert (await c.get(f"/api/runs/{rid}/stream", headers={"x-owner": "mallory"})).status_code == 403
+    assert (await c.post(f"/api/runs/{rid}/cancel", headers={"x-owner": "mallory"})).status_code == 403
+    assert (
+        await c.post(f"/api/runs/{rid}/input", json={"text": "x"}, headers={"x-owner": "mallory"})
+    ).status_code == 403
+    assert (await h.start("chat-1", "x", owner="mallory")).status_code == 403
+    assert (await c.get(f"/api/runs/{rid}/stream")).status_code == 401
+    assert (await c.get("/api/runs/nope/stream", headers={"x-owner": "alice"})).status_code == 404
+    assert (await c.post("/api/chats/c/runs", json={}, headers={"x-owner": "alice"})).status_code == 422
+
+
+async def test_one_run_per_chat_and_one_conversation_per_chat(h: Harness) -> None:
+    h.model.extend([slow(1), [assistant_message("first")], [assistant_message("second")]])
+    first = await h.start("chat-1", "q1")
+    busy = await h.start("chat-1", "q2")
+    assert (first.status_code, busy.status_code) == (202, 409)
+    await h.stream(first.json()["run_id"])
+    again = await h.start("chat-1", "q3")  # sent the moment `done` was seen: the chat is already free
+    assert again.status_code == 202
+    await h.stream(again.json()["run_id"])
+    conv_ids = {c.conversation_id for c in h.model.calls}
+    assert conv_ids == {"conv_0"}  # every model call in the chat used the one conversation
+
+
+async def test_cancel_stops_the_run(h: Harness) -> None:
+    h.model.extend([slow(1), [assistant_message("never sent")]])
+    rid = (await h.start("chat-1", "q")).json()["run_id"]
+    await h.wait_for_event(rid, "tool_called")
+    assert (await h.client.post(f"/api/runs/{rid}/cancel", headers={"x-owner": "alice"})).status_code == 202
+    events = await h.stream(rid)
+    assert events[-1] == {"type": "cancelled"}
+    assert "never sent" not in text(events)
+    assert (await h.stores.runs.get(OwnerId("alice"), RunId(rid))).status is RunStatus.CANCELLED
+
+
+async def test_steering_input_continues_the_run_with_the_new_message(h: Harness) -> None:
+    h.model.extend([slow(1), [assistant_message("BANANA")]])
+    rid = (await h.start("chat-1", "Write a long story.")).json()["run_id"]
+    await h.wait_for_event(rid, "tool_called")
+    r = await h.client.post(
+        f"/api/runs/{rid}/input", json={"text": "Reply only BANANA."}, headers={"x-owner": "alice"}
+    )
+    assert r.status_code == 202
+    events = await h.stream(rid)
+    assert {"type": "continued", "why": "input", "hop": 1} in events
+    assert events[-1] == {"type": "done"} and text(events) == "BANANA"
+    assert "Reply only BANANA." in json.dumps(h.model.calls[-1].input, default=str)
+    run = await h.stores.runs.get(OwnerId("alice"), RunId(rid))
+    assert (run.hops, run.pending_input) == (1, ())
+
+
+async def test_budget_continues_in_a_new_invocation(h: Harness) -> None:
+    h.settings = replace(FAST, run_budget_s=0.1)
+    h.model.extend([slow(1), [assistant_message("A1 shipped Monday.")]])
+    rid = (await h.start("chat-1", "q")).json()["run_id"]
+    events = await h.stream(rid)
+    assert {"type": "continued", "why": "budget", "hop": 1} in events
+    assert events[-1] == {"type": "done"} and text(events) == "A1 shipped Monday."
+    assert len(h.tasks) == 2  # the continuation ran as its own worker invocation
+
+
+async def test_worker_that_never_starts_is_reported_lost(h: Harness) -> None:
+    h.drop_jobs = True
+    rid = (await h.start("chat-1", "q")).json()["run_id"]
+    events = await h.stream(rid)
+    assert events[-1]["type"] == "error" and events[-1]["message"].startswith("worker lost")
+    assert (await h.stores.runs.get(OwnerId("alice"), RunId(rid))).status is RunStatus.FAILED
+    assert (await h.start("chat-1", "q2")).status_code == 202  # the lost run released the chat
+
+
+async def test_worker_killed_mid_run_is_reported_lost(h: Harness) -> None:
+    h.kill_after_s = 0.1
+    h.model.extend([slow(5)])
+    rid = (await h.start("chat-1", "q")).json()["run_id"]
+    events = await h.stream(rid)
+    assert events[-1]["type"] == "error" and "worker lost" in events[-1]["message"]
+    assert "tool_called" in [e["type"] for e in events]
+
+
+async def test_worker_entry_parses_the_async_invoke_payload(h: Harness) -> None:
+    h.model.extend([[assistant_message("hi")]])
+    h.drop_jobs = True
+    rid = (await h.start("chat-1", "q")).json()["run_id"]
+    r = await h.client.post("/events", json={"kind": "start", "run_id": rid, "owner": "alice"})
+    assert r.json() == {"status": "completed"}
+    assert (
+        await h.client.post("/events", json={"kind": "bogus", "run_id": rid, "owner": "alice"})
+    ).status_code == 400
