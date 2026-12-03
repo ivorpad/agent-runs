@@ -48,10 +48,18 @@
    "id": "apifn",
    "icon": "lambda",
    "title": "API function",
-   "subtitle": "start, stream, cancel",
+   "subtitle": "start, status, events, cancel,\ninput; creates the conversation",
    "col": 4,
    "row": 0,
    "label": "top"
+  },
+  {
+   "id": "streamfn",
+   "icon": "lambda",
+   "title": "Stream function",
+   "subtitle": "SSE while the run generates,\nreserved concurrency",
+   "col": 3,
+   "row": 2
   },
   {
    "id": "queue",
@@ -93,9 +101,9 @@
    "id": "secrets",
    "icon": "secrets_manager",
    "title": "Secrets Manager",
-   "subtitle": "OpenAI key",
-   "col": 5,
-   "row": 3
+   "subtitle": "OpenAI key; every function\nreads it at start",
+   "col": 7,
+   "row": 2
   },
   {
    "id": "dlq",
@@ -129,7 +137,8 @@
     "worker",
     "ddb",
     "secrets",
-    "dlq"
+    "dlq",
+    "streamfn"
    ],
    "pad": 30
   }
@@ -153,12 +162,18 @@
   {
    "from": "apigw",
    "to": "apifn",
-   "label": "streaming\ninvoke"
+   "label": "every other\nroute"
+  },
+  {
+   "from": "apigw",
+   "to": "streamfn",
+   "label": "GET .../stream",
+   "label_side": "right"
   },
   {
    "from": "apifn",
    "to": "queue",
-   "label": "SendMessage\n(429 when full)"
+   "label": "SendMessage\n(429 past owner cap)"
   },
   {
    "from": "queue",
@@ -168,7 +183,7 @@
   {
    "from": "worker",
    "to": "openai",
-   "label": "Runner.run_streamed"
+   "label": "Runner.run_streamed;\nclose orphan calls"
   },
   {
    "from": "queue",
@@ -192,10 +207,11 @@
    "from": "apifn",
    "to": "ddb",
    "route": "vh",
-   "label": "tail run log\n?after=seq",
+   "label": "create run,\nclaim chat",
    "label_side": "above",
    "exit_offset": 16,
-   "label_segment": 1
+   "label_segment": 1,
+   "entry_offset": -16
   },
   {
    "from": "worker",
@@ -207,32 +223,10 @@
    "label_segment": 1
   },
   {
-   "from": "worker",
-   "to": "secrets",
-   "route": "vh",
-   "exit_offset": 20,
-   "label": "GetSecretValue",
-   "label_side": "below",
-   "label_segment": 1
-  },
-  {
-   "from": "apifn",
-   "to": "secrets",
-   "route": "vh",
-   "exit_offset": -8,
-   "label": "GetSecretValue",
-   "label_side": "below",
-   "label_segment": 1
-  },
-  {
-   "from": "apifn",
-   "to": "openai",
-   "route": "vhv",
-   "exit_offset": -24,
-   "via": 1300,
-   "label": "conversations.create\n(first message)",
-   "label_side": "below",
-   "label_segment": 1
+   "from": "streamfn",
+   "to": "ddb",
+   "label": "tail run log\n?after=seq",
+   "label_side": "below"
   }
  ]
 }
