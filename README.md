@@ -283,8 +283,11 @@ The package is split by bounded context. Each context owns its model and its Dyn
 |---|---|---|
 | `tests/` | 41 tests: one file per context, `test_application.py`, `test_architecture.py` (import rules), `test_service.py` (offline pin: HTTP + worker + ScriptedModel) | passing |
 | `scripts/build_lambda.sh` | Builds the Lambda zip (arm64, Python 3.13) | run |
+| `scripts/deploy.sh` | Deploys or updates the stack: build, upload, secret, `cloudformation deploy`, code push, ALB target registration; safe to rerun | run on 2026-12-03 |
+| `scripts/destroy.sh` | Deletes the stack plus the two things it does not own (the secret, with no recovery window, and the code bucket) and checks all three are gone | not run yet |
+| `demo/` | Chat UI for a deployed stack: the Vite + AI SDK `useChat` app and a local BFF that maps run events to the AI SDK stream format; see `demo/README.md` | run on AWS 2026-12-03 |
 | `service/template.yaml` | CloudFormation: VPC, ALB, execute-api VPC endpoint, private REST API (`STREAM`, throttling 20 rps / 40 burst), the API function and the worker function (reserved concurrency `WorkerConcurrency`), SQS runs queue with event source mapping (`MaximumConcurrency` `WorkerConcurrency`) and redrive DLQ (`MaxReceiveCount` 5), DynamoDB with TTL, least-privilege role. Alarms are not in it | the async-invoke build was deployed and deleted; this template passes `validate-template` and `tests/test_template.py`, not deployed |
-| `service/verify.py` | Live checks through the ALB; `python service/verify.py [test names]` | 6 of 6 passing on the async-invoke build; the SQS checks (redelivery, poison message to the DLQ) have not run |
+| `service/verify.py` | Live checks through the ALB; `python service/verify.py [test names]` | 6 of 6 passing on the async-invoke build; not yet run on the SQS build. A run through the ALB, SQS and the worker (tool call, streamed answer, resume after a dropped stream) worked on 2026-12-03 |
 | `service/stream_test.sh` | curl that starts a run and prints each SSE line with its arrival time; set `API_HOST`, `API_ID`, `OWNER` | for your network |
 | `experiments/queue-vs-async/` | Throttled async invoke vs SQS event source mapping, same fake 30 s run: `template.yaml`, `run.py`, `result.txt` | verified (one run, stack deleted) |
 | `experiments/ablation/` | Crash ablation for once-only actions on real Lambda | verified on the async-invoke build |
@@ -300,6 +303,10 @@ uv run ruff check src tests
 uv run mypy                      # strict
 uv run pytest                    # offline: moto + ScriptedModel, no AWS or OpenAI calls
 scripts/build_lambda.sh          # build/fn.zip for the Lambda (arm64)
+OPENAI_KEY_CMD='vault get OPENAI_API_KEY' scripts/deploy.sh   # test stack in eu-west-2
+scripts/destroy.sh               # stack, secret and code bucket
 ```
+
+`deploy.sh` covers two steps the template cannot. It registers the execute-api VPC endpoint's IPs in the ALB target group, because CloudFormation does not expose them; without it the ALB answers 503. It strips whitespace from the OpenAI key before storing it: a trailing newline (which `vault get` prints) makes every OpenAI call fail with `APIConnectionError: Connection error.`
 
 CI (`.github/workflows/ci.yml`) runs the same three checks on every push and pull request. Secrets stay out of the repository: `.env` is ignored, the Lambda reads the OpenAI key from Secrets Manager, and the live scripts read `OPENAI_API_KEY` from the environment.

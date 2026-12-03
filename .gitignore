@@ -21,3 +21,8 @@ service/outputs.json
 
 .DS_Store
 experiments/ablation/role.arn
+
+# demo chat
+demo/.state.json
+demo/web/node_modules/
+service/secret.arn
