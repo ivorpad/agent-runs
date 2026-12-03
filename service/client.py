@@ -1,5 +1,4 @@
-"""The HTTP client contract for agent-runs (README Step 2), shared by service/verify.py and the local
-verification journeys (.claude/skills/verify-agent-runs).
+"""The HTTP client contract for agent-runs (README Step 2), used by service/verify.py.
 
 Target: AGENT_RUNS_BASE (e.g. http://127.0.0.1:8781, a local instance), else service/outputs.json
 (the deployed ALB, /prod, with the x-apigw-api-id header the VPC endpoint needs).
