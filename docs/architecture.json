@@ -1,0 +1,194 @@
+{
+ "name": "Resumable agent runs",
+ "grid": {
+  "col_width": 300,
+  "row_height": 270,
+  "icon": 64,
+  "x0": 40,
+  "y0": 260
+ },
+ "nodes": [
+  {
+   "id": "browser",
+   "icon": "users",
+   "title": "Browser",
+   "subtitle": "chat UI",
+   "col": 0,
+   "row": 0,
+   "dx": -120,
+   "label": "top"
+  },
+  {
+   "id": "alb",
+   "icon": "elastic_load_balancing",
+   "title": "ALB",
+   "col": 1,
+   "row": 0,
+   "label": "top"
+  },
+  {
+   "id": "vpce",
+   "style": "sketch=0;outlineConnect=0;fontColor=#232F3E;gradientColor=none;fillColor=#8C4FFF;strokeColor=none;dashed=0;verticalLabelPosition=bottom;verticalAlign=top;align=center;html=1;fontSize=12;fontStyle=0;aspect=fixed;pointerEvents=1;shape=mxgraph.aws4.endpoints;",
+   "title": "VPC endpoint",
+   "subtitle": "execute-api",
+   "col": 2,
+   "row": 0,
+   "label": "top"
+  },
+  {
+   "id": "apigw",
+   "icon": "api_gateway",
+   "title": "API Gateway",
+   "subtitle": "private REST, STREAM",
+   "col": 3,
+   "row": 0,
+   "label": "top"
+  },
+  {
+   "id": "apifn",
+   "icon": "lambda",
+   "title": "API function",
+   "subtitle": "start, stream, cancel",
+   "col": 4,
+   "row": 0,
+   "label": "top"
+  },
+  {
+   "id": "worker",
+   "icon": "lambda",
+   "title": "LLM worker",
+   "subtitle": "Agents SDK runner",
+   "col": 5,
+   "row": 0,
+   "label": "top"
+  },
+  {
+   "id": "openai",
+   "icon": "client",
+   "title": "OpenAI API",
+   "subtitle": "conversation_id",
+   "col": 7,
+   "row": 0,
+   "dx": 40,
+   "label": "top"
+  },
+  {
+   "id": "ddb",
+   "icon": "dynamodb",
+   "title": "DynamoDB",
+   "subtitle": "runs, run log, chats",
+   "col": 4.5,
+   "row": 1
+  },
+  {
+   "id": "secrets",
+   "icon": "secrets_manager",
+   "title": "Secrets Manager",
+   "subtitle": "OpenAI key",
+   "col": 6,
+   "row": 1
+  },
+  {
+   "id": "dlq",
+   "icon": "sqs",
+   "title": "Amazon SQS",
+   "subtitle": "worker DLQ",
+   "col": 5,
+   "row": 2
+  }
+ ],
+ "groups": [
+  {
+   "id": "gvpc",
+   "type": "group_vpc2",
+   "label": "VPC",
+   "members": [
+    "alb",
+    "vpce"
+   ],
+   "pad": 20
+  },
+  {
+   "id": "gcloud",
+   "type": "group_aws_cloud_alt",
+   "label": "AWS Cloud",
+   "members": [
+    "gvpc",
+    "apigw",
+    "apifn",
+    "worker",
+    "ddb",
+    "secrets",
+    "dlq"
+   ],
+   "pad": 30
+  }
+ ],
+ "edges": [
+  {
+   "from": "browser",
+   "to": "alb",
+   "label": "POST run\nGET stream (SSE)"
+  },
+  {
+   "from": "alb",
+   "to": "vpce",
+   "label": "HTTPS"
+  },
+  {
+   "from": "vpce",
+   "to": "apigw",
+   "label": "private API"
+  },
+  {
+   "from": "apigw",
+   "to": "apifn",
+   "label": "streaming\ninvoke"
+  },
+  {
+   "from": "apifn",
+   "to": "worker",
+   "label": "async\nInvoke"
+  },
+  {
+   "from": "worker",
+   "to": "openai",
+   "label": "Runner.run_streamed"
+  },
+  {
+   "from": "apifn",
+   "to": "ddb",
+   "route": "vh",
+   "label": "tail run log\n?after=seq",
+   "label_side": "left"
+  },
+  {
+   "from": "worker",
+   "to": "ddb",
+   "route": "vh",
+   "exit_offset": -20,
+   "label": "append events",
+   "label_side": "above",
+   "label_segment": 1
+  },
+  {
+   "from": "worker",
+   "to": "secrets",
+   "route": "vh",
+   "exit_offset": 20,
+   "label": "GetSecretValue",
+   "label_side": "below",
+   "label_segment": 1
+  },
+  {
+   "from": "worker",
+   "to": "dlq",
+   "route": "v",
+   "exit_offset": 0,
+   "dashed": true,
+   "label": "on failure",
+   "label_side": "right",
+   "label_shift": 90
+  }
+ ]
+}

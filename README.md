@@ -9,7 +9,11 @@ For an agent implementing a production chat agent on AWS. Every rule says where 
 
 Authentication and authorization are out of scope here. The contract: your auth layer gives the API function a trusted **owner** id per request, and every call below takes it.
 
-## Use this file when
+![Architecture: browser to ALB, VPC endpoint, private API Gateway, API function, LLM worker, DynamoDB, Secrets Manager, SQS DLQ and the OpenAI API](docs/architecture.png)
+
+Source: [`docs/architecture.drawio`](docs/architecture.drawio), built from `docs/architecture.json`.
+
+## Contents
 
 | You need to... | Go to |
 |---|---|
