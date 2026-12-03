@@ -128,16 +128,24 @@ def t_dead_worker_and_dlq():
     _, ev = stream(b["run_id"])
     lost_after = round(time.time() - t0, 1)
     sqs = boto3.client("sqs", region_name=R)
-    msgs = []
-    for _ in range(6):
-        msgs += sqs.receive_message(QueueUrl=out["DlqUrl"], MaxNumberOfMessages=10, WaitTimeSeconds=10).get("Messages", [])
-        if any(b["run_id"] in m["Body"] for m in msgs):
-            break
-    hit = [json.loads(m["Body"]) for m in msgs if b["run_id"] in m["Body"]]
-    cond = hit[0]["requestContext"]["condition"] if hit else None
-    ok = ev[-1]["type"] == "error" and "worker lost" in ev[-1]["message"] and bool(hit)
-    record("dead worker: heartbeat -> error event; crash -> DLQ", ok,
-           f"stream ended after {lost_after}s with {ev[-1]}; DLQ record for run: {bool(hit)} condition={cond}")
+    vis, receives = int(out.get("QueueVisibilityS", "1800")), int(out.get("MaxReceiveCount", "5"))
+    # A poison message crashes every worker that receives it, so it reaches the DLQ after
+    # MaxReceiveCount receives, one visibility timeout apart.
+    poison = {"kind": "test_poison", "run_id": "poison-" + uuid.uuid4().hex[:6], "owner": "alice"}
+    sqs.send_message(QueueUrl=out["QueueUrl"], MessageBody=json.dumps(poison))
+    # Meanwhile the crashed run's start message comes back after one visibility timeout. The run
+    # is already failed, so the worker must take nothing: its log stays at the error event.
+    time.sleep(vis + 60)
+    _, after_redelivery = stream(b["run_id"], after=0)
+    msgs, deadline = [], t0 + receives * vis + 180
+    while time.time() < deadline and not any(poison["run_id"] in m["Body"] for m in msgs):
+        msgs += sqs.receive_message(QueueUrl=out["DlqUrl"], MaxNumberOfMessages=10, WaitTimeSeconds=20).get("Messages", [])
+    hit = [json.loads(m["Body"]) for m in msgs if poison["run_id"] in m["Body"]]
+    lost = ev[-1]["type"] == "error" and "worker lost" in ev[-1]["message"]
+    ok = lost and after_redelivery == ev and bool(hit)
+    record("dead worker: error event; redelivery reruns nothing; poison -> DLQ", ok,
+           f"stream ended after {lost_after}s with {ev[-1]}; log unchanged after redelivery: {after_redelivery == ev}; "
+           f"DLQ record: {hit[:1]} after {round(time.time() - t0)}s")
 
 
 tests = [t_alb_quiet_and_budget, t_owner_checks, t_chat_lease_and_memory, t_cancel, t_steer_input, t_dead_worker_and_dlq]

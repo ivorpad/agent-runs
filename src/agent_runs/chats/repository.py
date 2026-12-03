@@ -75,6 +75,24 @@ class ChatRepository:
             raise ChatBusy(f"{chat_id} is held by run {chat.active_run_id}") from e
         return _parse(r["Attributes"])
 
+    async def hand_over(self, chat_id: ChatId, from_run: RunId, to_run: RunId, lease_s: int) -> None:
+        """Pass the chat straight from an ending run to its successor, so no other run can take it in
+        between. ChatBusy when from_run no longer holds it (its lease expired and another run took it)."""
+        now = int(self.clock())
+        try:
+            await call(
+                self.table,
+                "update_item",
+                Key=_key(chat_id),
+                UpdateExpression="SET active_run_id = :to, lease_until = :l",
+                ConditionExpression="active_run_id = :from",
+                ExpressionAttributeValues={":to": to_run, ":from": from_run, ":l": now + lease_s},
+            )
+        except ClientError as e:
+            if cond_failed(e):
+                raise ChatBusy(f"{chat_id} is no longer held by run {from_run}") from e
+            raise
+
     async def release(self, chat_id: ChatId, run_id: RunId) -> None:
         """Only the holder releases; after an expired lease another run may already hold it."""
         try:

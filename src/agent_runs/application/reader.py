@@ -1,7 +1,8 @@
 """Reader: tails one run's log as SSE frames for a viewer.
 
 Replays from `after`, then follows the run with adaptive polling until a terminal event, the
-viewer disconnects, or the stream cap. Detects a worker that stopped beating and ends its run.
+viewer disconnects, or the stream cap. Ends a run that stalled: queued too long or its worker
+stopped beating (Run.stalled).
 """
 
 from __future__ import annotations
@@ -10,17 +11,15 @@ import asyncio
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 
-from agent_runs.application.lifecycle import finish
-from agent_runs.application.policy import Finish
-from agent_runs.application.stores import Stores
+from agent_runs.application.lifecycle import Lifecycle
 from agent_runs.config import Settings
-from agent_runs.run_log.events import PING_FRAME, Failed, is_terminal, sse_frame
+from agent_runs.run_log.events import PING_FRAME, is_terminal, sse_frame
 from agent_runs.run_log.polling import poll_delay
-from agent_runs.runs.model import Run, RunStatus
+from agent_runs.runs.model import Run
 
 
 async def tail(
-    stores: Stores,
+    life: Lifecycle,
     settings: Settings,
     run: Run,
     after: int,
@@ -30,6 +29,7 @@ async def tail(
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> AsyncIterator[str]:
     """`run` is already owner-checked. Yields SSE frames."""
+    stores = life.stores
     cursor, started = after, clock()
     last_sent, last_stale_check = started, float("-inf")  # first heartbeat check on the first loop
     empty_streak = 0
@@ -55,15 +55,7 @@ async def tail(
                 if ended_quietly_since is not None:
                     return
                 ended_quietly_since = clock()
-            if current.worker_lost(now=clock(), stale_s=settings.stale_s) and await stores.runs.claim_lost(
-                current
-            ):
-                silent = int(clock() - (current.heartbeat_at or current.created_at))
-                await finish(
-                    stores,
-                    current,
-                    Finish(RunStatus.FAILED, Failed(f"worker lost: no heartbeat for {silent} s")),
-                )
+            await life.reap(current, now=clock())
         if clock() - last_sent >= settings.ping_s:
             yield PING_FRAME
             last_sent = clock()

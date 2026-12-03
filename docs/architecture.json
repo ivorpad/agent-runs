@@ -54,11 +54,20 @@
    "label": "top"
   },
   {
+   "id": "queue",
+   "icon": "sqs",
+   "title": "Amazon SQS",
+   "subtitle": "runs queue",
+   "col": 5,
+   "row": 0,
+   "label": "top"
+  },
+  {
    "id": "worker",
    "icon": "lambda",
    "title": "LLM worker",
-   "subtitle": "Agents SDK runner",
-   "col": 5,
+   "subtitle": "Agents SDK, reserved concurrency",
+   "col": 6,
    "row": 0,
    "label": "top"
   },
@@ -67,7 +76,7 @@
    "icon": "client",
    "title": "OpenAI API",
    "subtitle": "conversation_id",
-   "col": 7,
+   "col": 8,
    "row": 0,
    "dx": 40,
    "label": "top"
@@ -77,16 +86,16 @@
    "icon": "dynamodb",
    "title": "DynamoDB",
    "subtitle": "runs, run log, chats",
-   "col": 4.5,
-   "row": 1
+   "col": 5,
+   "row": 2
   },
   {
    "id": "secrets",
    "icon": "secrets_manager",
    "title": "Secrets Manager",
    "subtitle": "OpenAI key",
-   "col": 6,
-   "row": 1
+   "col": 5,
+   "row": 3
   },
   {
    "id": "dlq",
@@ -94,7 +103,7 @@
    "title": "Amazon SQS",
    "subtitle": "worker DLQ",
    "col": 5,
-   "row": 2
+   "row": 1
   }
  ],
  "groups": [
@@ -116,6 +125,7 @@
     "gvpc",
     "apigw",
     "apifn",
+    "queue",
     "worker",
     "ddb",
     "secrets",
@@ -147,8 +157,13 @@
   },
   {
    "from": "apifn",
+   "to": "queue",
+   "label": "SendMessage\n(429 when full)"
+  },
+  {
+   "from": "queue",
    "to": "worker",
-   "label": "async\nInvoke"
+   "label": "event source\nmax concurrency"
   },
   {
    "from": "worker",
@@ -156,17 +171,37 @@
    "label": "Runner.run_streamed"
   },
   {
+   "from": "queue",
+   "to": "dlq",
+   "dashed": true,
+   "exit_offset": -16,
+   "label": "redrive after\n5 failed receives",
+   "label_side": "left"
+  },
+  {
+   "from": "worker",
+   "to": "queue",
+   "route": "vhv",
+   "exit_offset": -20,
+   "entry_offset": 16,
+   "via": 480,
+   "label": "continue (next hop)",
+   "label_side": "below"
+  },
+  {
    "from": "apifn",
    "to": "ddb",
    "route": "vh",
    "label": "tail run log\n?after=seq",
-   "label_side": "left"
+   "label_side": "above",
+   "exit_offset": 16,
+   "label_segment": 1
   },
   {
    "from": "worker",
    "to": "ddb",
    "route": "vh",
-   "exit_offset": -20,
+   "exit_offset": 0,
    "label": "append events",
    "label_side": "above",
    "label_segment": 1
@@ -181,14 +216,23 @@
    "label_segment": 1
   },
   {
-   "from": "worker",
-   "to": "dlq",
-   "route": "v",
-   "exit_offset": 0,
-   "dashed": true,
-   "label": "on failure",
-   "label_side": "right",
-   "label_shift": 90
+   "from": "apifn",
+   "to": "secrets",
+   "route": "vh",
+   "exit_offset": -8,
+   "label": "GetSecretValue",
+   "label_side": "below",
+   "label_segment": 1
+  },
+  {
+   "from": "apifn",
+   "to": "openai",
+   "route": "vhv",
+   "exit_offset": -24,
+   "via": 1300,
+   "label": "conversations.create\n(first message)",
+   "label_side": "below",
+   "label_segment": 1
   }
  ]
 }

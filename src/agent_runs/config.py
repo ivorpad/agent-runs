@@ -9,11 +9,14 @@ from dataclasses import dataclass
 @dataclass(frozen=True, slots=True)
 class Settings:
     table: str
-    function_name: str
+    queue_url: str  # SQS queue the worker reads through an event source mapping
     openai_secret: str
     run_budget_s: float = 240.0  # per worker invocation; keep below the Lambda timeout
     max_hops: int = 5  # continuations before a run fails
     stale_s: float = 45.0  # heartbeat age that marks a worker as lost
+    max_queue_s: float = 60.0  # a new run still queued after this fails as "not started"
+    max_hop_wait_s: float = 300.0  # a continuation waits longer: the viewer has half an answer already
+    max_queued: int = 20  # queue depth at which new runs get 429 instead of waiting
     heartbeat_s: float = 10.0  # keep well below stale_s
     flush_s: float = 0.25  # worker: buffered events -> run log
     control_s: float = 1.0  # worker: cancel / input / budget check; bounds cancel latency
@@ -27,22 +30,27 @@ class Settings:
 
     @property
     def chat_lease_s(self) -> int:
-        """Longest a run can legitimately hold its chat: every hop at full budget."""
-        return int(self.run_budget_s * (self.max_hops + 1))
+        """Longest a run can legitimately hold its chat: every hop at full budget plus every queue wait
+        at its limit. Shorter, and a second run could take the chat while this one waits to resume."""
+        working = self.run_budget_s * (self.max_hops + 1)
+        return int(working + self.max_queue_s + self.max_hops * self.max_hop_wait_s)
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> Settings:
         def num(name: str, default: float) -> float:
             return float(env.get(name, default))
 
-        defaults = cls(table="", function_name="", openai_secret="")
+        defaults = cls(table="", queue_url="", openai_secret="")
         return cls(
             table=env["TABLE"],
-            function_name=env["AWS_LAMBDA_FUNCTION_NAME"],
+            queue_url=env["QUEUE_URL"],
             openai_secret=env["OPENAI_SECRET"],
             run_budget_s=num("RUN_BUDGET_S", defaults.run_budget_s),
             max_hops=int(num("MAX_HOPS", defaults.max_hops)),
             stale_s=num("STALE_S", defaults.stale_s),
+            max_queue_s=num("MAX_QUEUE_S", defaults.max_queue_s),
+            max_hop_wait_s=num("MAX_HOP_WAIT_S", defaults.max_hop_wait_s),
+            max_queued=int(num("MAX_QUEUED", defaults.max_queued)),
             heartbeat_s=num("HEARTBEAT_S", defaults.heartbeat_s),
             flush_s=num("FLUSH_S", defaults.flush_s),
             control_s=num("CONTROL_S", defaults.control_s),

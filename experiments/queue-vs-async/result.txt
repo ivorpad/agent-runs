@@ -1,0 +1,51 @@
+sent 20 per mode in 5.1s
+t+    5s done {'async': 0, 'sqs': 0}
+t+   35s done {'async': 2, 'sqs': 2}
+t+   65s done {'async': 4, 'sqs': 2}
+t+   95s done {'async': 6, 'sqs': 4}
+t+  126s done {'async': 6, 'sqs': 6}
+t+  156s done {'async': 8, 'sqs': 7}
+t+  186s done {'async': 8, 'sqs': 9}
+t+  216s done {'async': 8, 'sqs': 11}
+t+  246s done {'async': 8, 'sqs': 12}
+t+  276s done {'async': 9, 'sqs': 14}
+t+  306s done {'async': 10, 'sqs': 15}
+t+  336s done {'async': 11, 'sqs': 17}
+t+  366s done {'async': 11, 'sqs': 19}
+t+  396s done {'async': 11, 'sqs': 20}
+t+  426s done {'async': 11, 'sqs': 20}
+t+  456s done {'async': 11, 'sqs': 20}
+t+  486s done {'async': 11, 'sqs': 20}
+t+  516s done {'async': 11, 'sqs': 20}
+t+  546s done {'async': 13, 'sqs': 20}
+t+  576s done {'async': 15, 'sqs': 20}
+t+  607s done {'async': 15, 'sqs': 20}
+t+  637s done {'async': 15, 'sqs': 20}
+t+  667s done {'async': 15, 'sqs': 20}
+t+  697s done {'async': 15, 'sqs': 20}
+t+  727s done {'async': 15, 'sqs': 20}
+t+  757s done {'async': 15, 'sqs': 20}
+t+  787s done {'async': 15, 'sqs': 20}
+t+  817s done {'async': 15, 'sqs': 20}
+t+  847s done {'async': 17, 'sqs': 20}
+t+  877s done {'async': 18, 'sqs': 20}
+t+  907s done {'async': 18, 'sqs': 20}
+t+  937s done {'async': 18, 'sqs': 20}
+t+  967s done {'async': 18, 'sqs': 20}
+t+  997s done {'async': 18, 'sqs': 20}
+t+ 1027s done {'async': 18, 'sqs': 20}
+t+ 1057s done {'async': 18, 'sqs': 20}
+t+ 1087s done {'async': 18, 'sqs': 20}
+t+ 1117s done {'async': 18, 'sqs': 20}
+t+ 1148s done {'async': 18, 'sqs': 20}
+t+ 1178s done {'async': 20, 'sqs': 20}
+
+async: started 20/20, finished 20, duplicates 0
+  start delay s: min 1 median 261 max 1143
+  start times (s after send): [1, 1, 32, 32, 63, 64, 122, 123, 245, 247, 281, 500, 506, 532, 538, 790, 816, 830, 1145, 1146]
+  last finished at t+1176s (ideal with 2 workers: 300s)
+
+sqs: started 20/20, finished 20, duplicates 0
+  start delay s: min 1 median 173 max 347
+  start times (s after send): [1, 2, 51, 52, 83, 94, 118, 131, 153, 171, 183, 209, 224, 245, 254, 282, 286, 317, 327, 352]
+  last finished at t+382s (ideal with 2 workers: 300s)

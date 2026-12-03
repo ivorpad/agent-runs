@@ -11,7 +11,7 @@ from agent_runs.shared.ids import ChatId, OwnerId, RunId
 
 
 class RunStatus(StrEnum):
-    CREATED = "created"
+    QUEUED = "queued"  # waiting in SQS for a worker: at creation and between continuation hops
     RUNNING = "running"
     COMPLETED = "completed"
     FAILED = "failed"
@@ -22,13 +22,16 @@ class RunStatus(StrEnum):
         return self in {RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED}
 
 
-# new status -> statuses it may be entered from. RUNNING -> RUNNING is a continuation hop; a
-# terminal status may be re-entered so a repeated finish converges instead of failing.
+# new status -> statuses it may be entered from. A continuation hop is RUNNING -> QUEUED -> RUNNING,
+# and a worker takes a queued run only at the hop its message names, so a duplicate or late message
+# finds nothing to take. A queued run can be cancelled before any worker takes it. A terminal status
+# may be re-entered so a repeated finish converges instead of failing.
 ALLOWED_FROM: Mapping[RunStatus, frozenset[RunStatus]] = {
-    RunStatus.RUNNING: frozenset({RunStatus.CREATED, RunStatus.RUNNING}),
+    RunStatus.QUEUED: frozenset({RunStatus.RUNNING}),
+    RunStatus.RUNNING: frozenset({RunStatus.QUEUED}),
     RunStatus.COMPLETED: frozenset({RunStatus.RUNNING, RunStatus.COMPLETED}),
-    RunStatus.CANCELLED: frozenset({RunStatus.RUNNING, RunStatus.CANCELLED}),
-    RunStatus.FAILED: frozenset({RunStatus.CREATED, RunStatus.RUNNING, RunStatus.FAILED}),
+    RunStatus.CANCELLED: frozenset({RunStatus.QUEUED, RunStatus.RUNNING, RunStatus.CANCELLED}),
+    RunStatus.FAILED: frozenset({RunStatus.QUEUED, RunStatus.RUNNING, RunStatus.FAILED}),
 }
 
 
@@ -54,15 +57,24 @@ class Run:
     status: RunStatus
     question: str
     hops: int
-    created_at: int
-    heartbeat_at: int | None
+    queued_at: int  # when it last entered QUEUED
+    heartbeat_at: int | None  # set when a worker takes it, then every heartbeat_s
     cancel_requested: bool
     pending_input: tuple[str, ...]
     checkpoint_version: int
 
-    def worker_lost(self, *, now: float, stale_s: float) -> bool:
-        """Live, but its heartbeat (or, before the first beat, its creation) is older than stale_s."""
-        if self.status not in (RunStatus.CREATED, RunStatus.RUNNING):
-            return False
-        last_sign_of_life = self.heartbeat_at if self.heartbeat_at is not None else self.created_at
-        return now - last_sign_of_life > stale_s
+    def stalled(self, *, now: float, stale_s: float, max_queue_s: float, max_hop_wait_s: float) -> str | None:
+        """Why this live run can no longer finish on its own, or None. A queued run waits for a free
+        worker: a new run up to max_queue_s, a continuation (the viewer already has part of the answer)
+        up to max_hop_wait_s. A running one must keep beating (stale_s)."""
+        if self.status is RunStatus.QUEUED:
+            waited = now - self.queued_at
+            if self.hops == 0 and waited > max_queue_s:
+                return f"not started: queued for {int(waited)} s"
+            if self.hops > 0 and waited > max_hop_wait_s:
+                return f"continuation not picked up: queued for {int(waited)} s"
+        if self.status is RunStatus.RUNNING:
+            silent = now - (self.heartbeat_at if self.heartbeat_at is not None else self.queued_at)
+            if silent > stale_s:
+                return f"worker lost: no heartbeat for {int(silent)} s"
+        return None

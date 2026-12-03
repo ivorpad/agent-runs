@@ -50,20 +50,28 @@ Next = Finish | ResumeCheckpoint | NewTurn
 
 
 def decide_next(
-    *, stop: StopReason | None, answered: bool, pending_input: tuple[str, ...], hops: int, max_hops: int
+    *,
+    stop: StopReason | None,
+    cancel_requested: bool,
+    answered: bool,
+    pending_input: tuple[str, ...],
+    hops: int,
+    max_hops: int,
 ) -> Next:
-    if stop is None:
-        return Finish(RunStatus.COMPLETED, Done())
-    if stop is StopReason.CANCEL:
+    """What to do once the agent's stream has ended. A Finish never drops input: whoever ends the
+    run hands pending input to the next run on the chat (lifecycle.finish)."""
+    if stop is StopReason.CANCEL or cancel_requested:  # a cancel that came after another stop still wins
         return Finish(RunStatus.CANCELLED, Cancelled())
+    if not pending_input and (stop is None or answered):
+        return Finish(RunStatus.COMPLETED, Done())  # resuming an answered turn would write it again
     hop = hops + 1
     if hop > max_hops:
+        if answered:
+            return Finish(RunStatus.COMPLETED, Done())
         return Finish(RunStatus.FAILED, Failed(f"run exceeded {max_hops} continuations"))
-    if answered and not pending_input:  # budget hit after the answer: resuming would write it again
-        return Finish(RunStatus.COMPLETED, Done())
     if answered:
         return NewTurn(hop, pending_input)
-    return ResumeCheckpoint(hop, StopReason.INPUT if pending_input else stop, pending_input)
+    return ResumeCheckpoint(hop, StopReason.INPUT if pending_input or stop is None else stop, pending_input)
 
 
 def continued_event(nxt: ResumeCheckpoint | NewTurn) -> Continued:

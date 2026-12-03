@@ -34,19 +34,26 @@ class Continued:
     kind: Literal["continued"] = "continued"
 
 
+# Terminal events. next_run_id is set when input the run had accepted but not read was handed to a
+# new run on the same chat; the client streams that run next.
+
+
 @dataclass(frozen=True, slots=True)
 class Done:
+    next_run_id: str | None = None
     kind: Literal["done"] = "done"
 
 
 @dataclass(frozen=True, slots=True)
 class Failed:
     message: str
+    next_run_id: str | None = None
     kind: Literal["error"] = "error"
 
 
 @dataclass(frozen=True, slots=True)
 class Cancelled:
+    next_run_id: str | None = None
     kind: Literal["cancelled"] = "cancelled"
 
 
@@ -72,6 +79,8 @@ def to_wire(event: Event) -> str:
             body = {"type": "error", "message": m}
         case Done() | Cancelled():
             body = {"type": event.kind}
+    if isinstance(event, Done | Failed | Cancelled) and event.next_run_id:
+        body["next_run_id"] = event.next_run_id
     return json.dumps(body)
 
 
@@ -88,11 +97,11 @@ def from_wire(raw: str) -> Event:
         case "continued":
             return Continued(StopReason(d["why"]), int(d["hop"]))
         case "done":
-            return Done()
+            return Done(d.get("next_run_id"))
         case "error":
-            return Failed(d["message"])
+            return Failed(d["message"], d.get("next_run_id"))
         case "cancelled":
-            return Cancelled()
+            return Cancelled(d.get("next_run_id"))
         case other:
             raise ValueError(f"unknown event type {other!r}")
 

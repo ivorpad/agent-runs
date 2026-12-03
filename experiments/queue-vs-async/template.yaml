@@ -1,0 +1,83 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Throttled async invoke vs SQS event source mapping, same fake 30 s agent run.
+Resources:
+  Runs:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      KeySchema: [{AttributeName: id, KeyType: HASH}]
+      AttributeDefinitions: [{AttributeName: id, AttributeType: S}]
+  Role:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: sts:AssumeRole}]
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaSQSQueueExecutionRole
+      Policies:
+        - PolicyName: runs
+          PolicyDocument:
+            Statement: [{Effect: Allow, Action: dynamodb:UpdateItem, Resource: !GetAtt Runs.Arn}]
+  AsyncFn:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.13
+      Handler: index.handler
+      Timeout: 60
+      ReservedConcurrentExecutions: 2
+      Role: !GetAtt Role.Arn
+      Environment: {Variables: {TABLE: !Ref Runs, MODE: async}}
+      Code:
+        ZipFile: |
+          import json, os, time, boto3
+          t = boto3.resource("dynamodb").Table(os.environ["TABLE"])
+          def run(job):
+              start = time.time()
+              t.update_item(Key={"id": job["id"]},
+                  UpdateExpression="ADD attempts :one SET #s=:s, #st=if_not_exists(#st, :st), #m=:m", ExpressionAttributeNames={"#s": "sent", "#st": "started", "#m": "mode"},
+                  ExpressionAttributeValues={":one": 1, ":s": str(job["sent"]), ":st": str(start), ":m": os.environ["MODE"]})
+              time.sleep(30)
+              t.update_item(Key={"id": job["id"]}, UpdateExpression="SET #e=:e", ExpressionAttributeNames={"#e": "ended"}, ExpressionAttributeValues={":e": str(time.time())})
+          def handler(event, ctx):
+              for r in event.get("Records", [event]):
+                  run(json.loads(r["body"]) if "body" in r else r)
+  AsyncCfg:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties: {FunctionName: !Ref AsyncFn, Qualifier: $LATEST, MaximumRetryAttempts: 0}
+  SqsFn:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.13
+      Handler: index.handler
+      Timeout: 60
+      Role: !GetAtt Role.Arn
+      Environment: {Variables: {TABLE: !Ref Runs, MODE: sqs}}
+      Code:
+        ZipFile: |
+          import json, os, time, boto3
+          t = boto3.resource("dynamodb").Table(os.environ["TABLE"])
+          def run(job):
+              start = time.time()
+              t.update_item(Key={"id": job["id"]},
+                  UpdateExpression="ADD attempts :one SET #s=:s, #st=if_not_exists(#st, :st), #m=:m", ExpressionAttributeNames={"#s": "sent", "#st": "started", "#m": "mode"},
+                  ExpressionAttributeValues={":one": 1, ":s": str(job["sent"]), ":st": str(start), ":m": os.environ["MODE"]})
+              time.sleep(30)
+              t.update_item(Key={"id": job["id"]}, UpdateExpression="SET #e=:e", ExpressionAttributeNames={"#e": "ended"}, ExpressionAttributeValues={":e": str(time.time())})
+          def handler(event, ctx):
+              for r in event.get("Records", [event]):
+                  run(json.loads(r["body"]) if "body" in r else r)
+  Queue:
+    Type: AWS::SQS::Queue
+    Properties: {VisibilityTimeout: 360}
+  Mapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      FunctionName: !Ref SqsFn
+      EventSourceArn: !GetAtt Queue.Arn
+      BatchSize: 1
+      ScalingConfig: {MaximumConcurrency: 2}
+Outputs:
+  Table: {Value: !Ref Runs}
+  AsyncFn: {Value: !Ref AsyncFn}
+  QueueUrl: {Value: !Ref Queue}

@@ -11,6 +11,13 @@ Parameters:
   ClientCidr: {Type: String, Description: "IP allowed to reach the ALB, e.g. 1.2.3.4/32"}
   RunBudgetS: {Type: String, Default: "240"}
   StaleS: {Type: String, Default: "45"}
+  WorkerConcurrency: {Type: Number, Default: 10, MinValue: 2, MaxValue: 1000,
+                      Description: "Most worker runs at once; size it from the OpenAI rate limit"}
+  MaxQueued: {Type: String, Default: "20", Description: "Queue depth at which new runs get 429"}
+  QueueVisibilityS: {Type: Number, Default: 1800,
+                     Description: "6x the worker timeout (Lambda SQS docs). A failed receive is retried after this"}
+  MaxReceiveCount: {Type: Number, Default: 5, MinValue: 1,
+                    Description: "Receives before the DLQ. AWS: at least 5, and not 1. A redelivery never reruns an agent: a worker takes a run only at the hop its message names"}
   TestHooks: {Type: String, Default: "0", AllowedValues: ["0", "1"]}
 
 Resources:
@@ -94,6 +101,11 @@ Resources:
   WorkerDlq:
     Type: AWS::SQS::Queue
     Properties: {MessageRetentionPeriod: 1209600}
+  RunsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: !Ref QueueVisibilityS  # Lambda's SQS docs: at least 6x the function timeout
+      RedrivePolicy: {deadLetterTargetArn: !GetAtt WorkerDlq.Arn, maxReceiveCount: !Ref MaxReceiveCount}
 
   # ---------- compute ----------
   FnRole:
@@ -108,13 +120,13 @@ Resources:
             Version: "2012-10-17"
             Statement:
               - {Effect: Allow, Action: [logs:CreateLogStream, logs:PutLogEvents],
-                 Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-fn:*"}
+                 Resource: [!Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-fn:*",
+                            !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-worker:*"]}
               - {Effect: Allow, Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:Query, dynamodb:BatchWriteItem],
                  Resource: !GetAtt Table.Arn}
               - {Effect: Allow, Action: secretsmanager:GetSecretValue, Resource: !Ref OpenAISecretArn}
-              - {Effect: Allow, Action: lambda:InvokeFunction,
-                 Resource: !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-fn"}
-              - {Effect: Allow, Action: sqs:SendMessage, Resource: !GetAtt WorkerDlq.Arn}
+              - {Effect: Allow, Action: [sqs:SendMessage, sqs:GetQueueAttributes, sqs:ReceiveMessage, sqs:DeleteMessage],
+                 Resource: !GetAtt RunsQueue.Arn}
   LogGroup:
     Type: AWS::Logs::LogGroup
     Properties: {LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-fn", RetentionInDays: 7}
@@ -127,7 +139,7 @@ Resources:
       Architectures: [arm64]
       Handler: run.sh
       MemorySize: 1024
-      Timeout: 300
+      Timeout: 900  # above the reader's 840 s stream cap, so a stream ends itself instead of being killed
       Role: !GetAtt FnRole.Arn
       Code: {S3Bucket: !Ref CodeBucket, S3Key: !Ref CodeKey}
       Layers: [!Sub "arn:aws:lambda:${AWS::Region}:753240598075:layer:LambdaAdapterLayerArm64:25"]
@@ -137,17 +149,55 @@ Resources:
           AWS_LWA_INVOKE_MODE: RESPONSE_STREAM
           PORT: "8080"
           TABLE: !Ref Table
+          QUEUE_URL: !Ref RunsQueue
+          MAX_QUEUED: !Ref MaxQueued
           OPENAI_SECRET: !Ref OpenAISecretName
           RUN_BUDGET_S: !Ref RunBudgetS
           STALE_S: !Ref StaleS
           TEST_HOOKS: !Ref TestHooks
-  FnAsync:
-    Type: AWS::Lambda::EventInvokeConfig
+          APP_ROLE: api
+  # The worker is its own function, so its routes are unreachable from API Gateway and its reserved
+  # concurrency (Lambda SQS docs: at least the event source's maximum concurrency, or Lambda may
+  # throttle messages) caps only agents, never the API.
+  WorkerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-worker", RetentionInDays: 7}
+  WorkerFn:
+    Type: AWS::Lambda::Function
+    DependsOn: WorkerLogGroup
     Properties:
-      FunctionName: !Ref Fn
-      Qualifier: $LATEST
-      MaximumRetryAttempts: 0
-      DestinationConfig: {OnFailure: {Destination: !GetAtt WorkerDlq.Arn}}
+      FunctionName: !Sub "${AWS::StackName}-worker"
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: run.sh
+      MemorySize: 1024
+      Timeout: 300
+      ReservedConcurrentExecutions: !Ref WorkerConcurrency
+      Role: !GetAtt FnRole.Arn
+      Code: {S3Bucket: !Ref CodeBucket, S3Key: !Ref CodeKey}
+      Layers: [!Sub "arn:aws:lambda:${AWS::Region}:753240598075:layer:LambdaAdapterLayerArm64:25"]
+      Environment:
+        Variables:
+          AWS_LAMBDA_EXEC_WRAPPER: /opt/bootstrap
+          PORT: "8080"
+          TABLE: !Ref Table
+          QUEUE_URL: !Ref RunsQueue
+          MAX_QUEUED: !Ref MaxQueued
+          OPENAI_SECRET: !Ref OpenAISecretName
+          RUN_BUDGET_S: !Ref RunBudgetS
+          STALE_S: !Ref StaleS
+          TEST_HOOKS: !Ref TestHooks
+          APP_ROLE: worker
+          # The adapter reports every HTTP status as success unless listed here (off by default), and
+          # a successful invocation deletes the SQS message. 5xx must fail it so SQS redelivers.
+          AWS_LWA_ERROR_STATUS_CODES: "500-599"
+  Worker:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      FunctionName: !Ref WorkerFn
+      EventSourceArn: !GetAtt RunsQueue.Arn
+      BatchSize: 1
+      ScalingConfig: {MaximumConcurrency: !Ref WorkerConcurrency}
 
   # ---------- private REST API, streaming ----------
   Api:
@@ -196,6 +246,10 @@ Outputs:
   ApiId: {Value: !Ref Api}
   TargetGroupArn: {Value: !Ref ApiTargets}
   VpceId: {Value: !Ref ApiVpce}
+  QueueUrl: {Value: !Ref RunsQueue}
+  QueueVisibilityS: {Value: !Ref QueueVisibilityS}
+  MaxReceiveCount: {Value: !Ref MaxReceiveCount}
   DlqUrl: {Value: !Ref WorkerDlq}
   TableName: {Value: !Ref Table}
   FunctionName: {Value: !Ref Fn}
+  WorkerFunctionName: {Value: !Ref WorkerFn}

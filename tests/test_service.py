@@ -1,7 +1,7 @@
 """Offline pin for the HTTP + worker contract: the scenarios service/verify.py checks live on AWS.
 
 The real FastAPI app, worker and store run against moto; ScriptedModel stands in for OpenAI and an
-in-process invoker stands in for Lambda's async invoke.
+in-process invoker stands in for SQS and its event source mapping.
 """
 
 from __future__ import annotations
@@ -17,16 +17,17 @@ import pytest
 from agents.testing import ScriptedModel, assistant_message, function_call
 
 from agent_runs.adapters.agent import build_agent
-from agent_runs.adapters.http import create_app
+from agent_runs.adapters.http import create_app, create_worker_app
 from agent_runs.application.stores import Stores
 from agent_runs.application.worker import Worker, WorkerJob
 from agent_runs.config import Settings
 from agent_runs.runs.model import RunStatus
-from agent_runs.shared.ids import ConversationId, OwnerId, RunId
+from agent_runs.shared.errors import NotFound
+from agent_runs.shared.ids import ChatId, ConversationId, OwnerId, RunId
 
 FAST = Settings(
     table="t",
-    function_name="f",
+    queue_url="q",
     openai_secret="s",
     run_budget_s=60,
     flush_s=0.01,
@@ -36,6 +37,9 @@ FAST = Settings(
     ping_s=0.3,
     heartbeat_s=0.05,
     stale_s=2.5,
+    max_queue_s=0.5,
+    max_hop_wait_s=2.0,
+    max_queued=3,
     stale_check_s=0.1,
 )
 
@@ -46,9 +50,11 @@ class Harness:
     model: ScriptedModel
     settings: Settings
     tasks: list[asyncio.Task[RunStatus]] = field(default_factory=list)
-    drop_jobs: bool = False  # simulate a worker that never starts
+    drop_jobs: bool = False  # simulate a job that waits in the queue and never reaches a worker
+    queued: int = 0  # what queue_depth reports
     kill_after_s: float | None = None  # simulate a worker killed mid-run
     client: httpx.AsyncClient = field(init=False)
+    worker_client: httpx.AsyncClient = field(init=False)  # the worker function's app (POST /events)
 
     async def invoke(self, job: WorkerJob) -> None:
         assert WorkerJob.from_payload(json.loads(json.dumps(job.to_payload()))) == job  # payload round-trips
@@ -93,15 +99,24 @@ async def h(stores: Stores) -> AsyncIterator[Harness]:
     async def handle_job(p: Mapping[str, Any]) -> Mapping[str, Any]:
         return {"status": (await harness.worker.run(WorkerJob.from_payload(p))).value}
 
+    async def queue_depth() -> int:
+        return harness.queued
+
     app = create_app(
         stores=stores,
         settings=FAST,
         invoke=harness.invoke,
+        queue_depth=queue_depth,
         new_conversation=new_conversation,
-        handle_job=handle_job,
     )
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as client:
-        harness.client = client
+    worker_app = create_worker_app(handle_job)
+    async with (
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as client,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=worker_app, raise_app_exceptions=False), base_url="http://w"
+        ) as wclient,
+    ):
+        harness.client, harness.worker_client = client, wclient
         yield harness
         await harness.settle()
 
@@ -207,13 +222,34 @@ async def test_budget_continues_in_a_new_invocation(h: Harness) -> None:
     assert len(h.tasks) == 2  # the continuation ran as its own worker invocation
 
 
-async def test_worker_that_never_starts_is_reported_lost(h: Harness) -> None:
+async def test_run_that_never_leaves_the_queue_fails_as_not_started(h: Harness) -> None:
     h.drop_jobs = True
     rid = (await h.start("chat-1", "q")).json()["run_id"]
     events = await h.stream(rid)
-    assert events[-1]["type"] == "error" and events[-1]["message"].startswith("worker lost")
+    assert events[-1]["type"] == "error" and events[-1]["message"].startswith("not started: queued for")
     assert (await h.stores.runs.get(OwnerId("alice"), RunId(rid))).status is RunStatus.FAILED
-    assert (await h.start("chat-1", "q2")).status_code == 202  # the lost run released the chat
+    assert (await h.start("chat-1", "q2")).status_code == 202  # the failed run released the chat
+    # the message finally reaches a worker: it finds the run failed and does nothing
+    late = await h.worker.run(WorkerJob("start", RunId(rid), OwnerId("alice")))
+    assert late is RunStatus.FAILED and await h.stores.log.read(RunId(rid), len(events)) == []
+
+
+async def test_full_queue_sheds_new_runs_with_429(h: Harness) -> None:
+    h.queued = FAST.max_queued
+    r = await h.start("chat-1", "q")
+    assert (r.status_code, r.headers["retry-after"]) == (429, "5")
+    with pytest.raises(NotFound):  # shed before anything was written
+        await h.stores.chats.get(OwnerId("alice"), ChatId("chat-1"))
+
+
+async def test_duplicate_delivery_runs_the_agent_once(h: Harness) -> None:
+    h.model.extend([slow(1), [assistant_message("done once")]])
+    rid = (await h.start("chat-1", "q")).json()["run_id"]
+    await h.wait_for_event(rid, "tool_called")
+    again = await h.worker.run(WorkerJob("start", RunId(rid), OwnerId("alice")))  # SQS delivered twice
+    assert again is RunStatus.RUNNING
+    events = await h.stream(rid)
+    assert events[-1] == {"type": "done"} and text(events) == "done once"
 
 
 async def test_worker_killed_mid_run_is_reported_lost(h: Harness) -> None:
@@ -225,12 +261,86 @@ async def test_worker_killed_mid_run_is_reported_lost(h: Harness) -> None:
     assert "tool_called" in [e["type"] for e in events]
 
 
-async def test_worker_entry_parses_the_async_invoke_payload(h: Harness) -> None:
+def sqs_event(body: Any) -> dict[str, Any]:
+    return {"Records": [{"messageId": "m1", "body": json.dumps(body) if not isinstance(body, str) else body}]}
+
+
+async def test_worker_entry_parses_the_sqs_event(h: Harness) -> None:
     h.model.extend([[assistant_message("hi")]])
     h.drop_jobs = True
     rid = (await h.start("chat-1", "q")).json()["run_id"]
-    r = await h.client.post("/events", json={"kind": "start", "run_id": rid, "owner": "alice"})
+    job = sqs_event({"kind": "start", "run_id": rid, "owner": "alice"})
+    assert (await h.client.post("/events", json=job)).status_code == 404  # not on the API
+    r = await h.worker_client.post("/events", json=job)
     assert r.json() == {"status": "completed"}
-    assert (
-        await h.client.post("/events", json={"kind": "bogus", "run_id": rid, "owner": "alice"})
-    ).status_code == 400
+    for bad in (
+        sqs_event({"kind": "bogus", "run_id": rid, "owner": "alice"}),
+        sqs_event("not json"),
+        {"kind": "start", "run_id": rid, "owner": "alice"},  # a bare payload is not an SQS event
+    ):
+        assert (await h.worker_client.post("/events", json=bad)).status_code == 400
+
+
+async def test_answering_the_agents_question_continues_the_chat(h: Harness) -> None:
+    h.model.extend([[assistant_message("Which order number?")], [assistant_message("A1 shipped Monday.")]])
+    rid = (await h.start("chat-1", "where is my order?")).json()["run_id"]
+    assert text(await h.stream(rid)) == "Which order number?"
+    await h.settle()
+    r = await h.client.post(f"/api/runs/{rid}/input", json={"text": "A1"}, headers={"x-owner": "alice"})
+    body = r.json()
+    assert r.status_code == 202 and body["input"] == "new_run" and body["chat_id"] == "chat-1"
+    assert body["run_id"] != rid
+    events = await h.stream(body["run_id"])
+    assert events[-1] == {"type": "done"} and text(events) == "A1 shipped Monday."
+    calls = h.model.calls  # the answer ran on the chat's conversation, so the first turn is context
+    assert calls[-1].conversation_id == calls[0].conversation_id is not None
+    assert (await h.client.post(f"/api/runs/{rid}/input", json={"text": "x"})).status_code == 401
+
+
+async def test_error_before_take_fails_the_worker_invocation(h: Harness, monkeypatch: Any) -> None:
+    """A 5xx makes the Web Adapter fail the invocation, so SQS redelivers instead of deleting."""
+    h.drop_jobs = True
+    rid = (await h.start("chat-1", "q")).json()["run_id"]
+
+    async def flaky(*_: Any, **__: Any) -> None:
+        raise ConnectionError("DynamoDB unavailable")
+
+    monkeypatch.setattr(type(h.stores.runs), "take", flaky)
+    job = sqs_event({"kind": "start", "run_id": rid, "owner": "alice"})
+    assert (await h.worker_client.post("/events", json=job)).status_code == 500
+
+
+async def test_continuation_that_fails_before_the_agent_hands_its_input_on(
+    h: Harness, monkeypatch: Any
+) -> None:
+    """record_hop moved the steer out of the run into the message; a failure must not drop it."""
+    h.model.extend([slow(1), [assistant_message("BANANA")]])
+    queue: list[WorkerJob] = []
+
+    async def hold(job: WorkerJob) -> None:
+        queue.append(job)
+
+    h.drop_jobs = True  # the API's start message: delivered by hand below
+    rid = (await h.start("chat-1", "Write a long story.")).json()["run_id"]
+    h.invoke = hold  # type: ignore[method-assign]  # the worker's own messages wait in `queue`
+    first = asyncio.create_task(h.worker.run(WorkerJob("start", RunId(rid), OwnerId("alice"))))
+    await h.wait_for_event(rid, "tool_called")
+    await h.client.post(
+        f"/api/runs/{rid}/input", json={"text": "Reply only BANANA."}, headers={"x-owner": "alice"}
+    )
+    assert await first is RunStatus.RUNNING  # hop recorded; the steer now lives only in the message
+    real_get = type(h.stores.chats).get
+    calls = [0]
+
+    async def get_once_fails(self: Any, *a: Any) -> Any:
+        calls[0] += 1
+        if calls[0] == 1:
+            raise ConnectionError("DynamoDB unavailable")
+        return await real_get(self, *a)
+
+    monkeypatch.setattr(type(h.stores.chats), "get", get_once_fails)
+    [cont] = queue
+    assert await h.worker.run(cont) is RunStatus.FAILED
+    [nxt] = queue[1:]  # the steer went to the next run on the chat
+    assert await h.worker.run(nxt) is RunStatus.COMPLETED
+    assert any("Reply only BANANA." in json.dumps(c.input, default=str) for c in h.model.calls)

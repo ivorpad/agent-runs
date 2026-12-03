@@ -8,16 +8,17 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any
 
 from agents import Agent, Runner
 from agents.result import RunResultStreaming
 
 from agent_runs.adapters.agent import to_domain_event
-from agent_runs.application.lifecycle import finish
+from agent_runs.application.lifecycle import Lifecycle
 from agent_runs.application.policy import (
     Finish,
     NewTurn,
@@ -27,60 +28,15 @@ from agent_runs.application.policy import (
     decide_stop,
 )
 from agent_runs.application.stores import Stores
+from agent_runs.application.worker_job import InvalidJob, Invoker, WorkerJob
 from agent_runs.config import Settings
-from agent_runs.run_log.events import Event, Failed
-from agent_runs.run_log.repository import RunLog
-from agent_runs.runs.model import Run, RunStatus, StopReason
-from agent_runs.shared.ids import OwnerId, RunId
+from agent_runs.run_log.events import Cancelled, Event, Failed
+from agent_runs.run_log.repository import LogClosed, RunLog
+from agent_runs.runs.model import InvalidTransition, Run, RunStatus, StopReason
+from agent_runs.shared.ids import RunId
 
-
-@dataclass(frozen=True, slots=True)
-class WorkerJob:
-    """The async-invoke payload. `start` runs the question; `continue` resumes the checkpoint
-    (adding new_input) or, when new_turn is set, starts a new turn on the same conversation."""
-
-    kind: Literal["start", "continue"]
-    run_id: RunId
-    owner: OwnerId
-    new_input: tuple[str, ...] = ()
-    new_turn: tuple[str, ...] = ()
-    crash_after_s: int | None = None  # test hook, honoured only when Settings.test_hooks
-
-    def to_payload(self) -> dict[str, Any]:
-        return {
-            "kind": self.kind,
-            "run_id": self.run_id,
-            "owner": self.owner,
-            "new_input": list(self.new_input),
-            "new_turn": list(self.new_turn),
-            "crash_after_s": self.crash_after_s,
-        }
-
-    @classmethod
-    def from_payload(cls, p: Mapping[str, Any]) -> WorkerJob:
-        """Parse the async-invoke payload (a system boundary): InvalidJob for anything malformed."""
-        kind = p.get("kind")
-        if kind not in ("start", "continue"):
-            raise InvalidJob(f"unknown job kind {kind!r}")
-        try:
-            crash = p.get("crash_after_s")
-            return cls(
-                kind=kind,
-                run_id=RunId(str(p["run_id"])),
-                owner=OwnerId(str(p["owner"])),
-                new_input=tuple(map(str, p.get("new_input") or ())),
-                new_turn=tuple(map(str, p.get("new_turn") or ())),
-                crash_after_s=int(crash) if crash is not None else None,
-            )
-        except (KeyError, TypeError, ValueError) as e:
-            raise InvalidJob(f"malformed job payload: {e}") from e
-
-
-class InvalidJob(ValueError):
-    """The async-invoke payload is not a WorkerJob."""
-
-
-Invoker = Callable[[WorkerJob], Awaitable[None]]  # fire-and-forget: Lambda async invoke in production
+logger = logging.getLogger(__name__)
+__all__ = ["InvalidJob", "Invoker", "Worker", "WorkerJob"]
 
 
 @dataclass(slots=True)
@@ -91,35 +47,64 @@ class Worker:
     invoke: Invoker
     clock: Callable[[], float] = time.monotonic
 
+    @property
+    def lifecycle(self) -> Lifecycle:
+        return Lifecycle(self.stores, self.settings, self.invoke)
+
     async def run(self, job: WorkerJob) -> RunStatus:
-        run = await self.stores.runs.get(job.owner, job.run_id)
-        chat = await self.stores.chats.get(job.owner, run.chat_id)
-        await self.stores.runs.transition(job.owner, job.run_id, RunStatus.RUNNING)
-        beat = asyncio.create_task(self._heartbeat(run.run_id))
-        log = _LogWriter(self.stores.log, run.run_id, self.settings.flush_s)
+        life = self.lifecycle
         try:
+            run = await self.stores.runs.take(job.owner, job.run_id, job.hop)
+        except InvalidTransition:
+            # A duplicate or late message (the run is past this hop or ended), or a run cancelled
+            # while it waited: this message has nothing to run.
+            current = await self.stores.runs.get(job.owner, job.run_id)
+            if current.status is RunStatus.QUEUED and current.cancel_requested:
+                with contextlib.suppress(InvalidTransition):
+                    await life.finish(
+                        current, Finish(RunStatus.CANCELLED, Cancelled()), only_from=RunStatus.QUEUED
+                    )
+                current = await self.stores.runs.get(job.owner, job.run_id)
+            return current.status
+        # From here every failure ends the run through finish(): a run that was taken must not stay
+        # `running` for a redelivery that take() would refuse.
+        lost = asyncio.Event()  # the run was ended elsewhere (reaped): stop the agent now
+        beat = asyncio.create_task(self._heartbeat(run.run_id, lost))
+        log = _LogWriter(self.stores.log, run.run_id, self.settings.flush_s, lost)
+        agent_started = False
+        try:
+            chat = await self.stores.chats.get(job.owner, run.chat_id)
             result = await self._start(job, run, str(chat.conversation_id))
-            stop = await self._drain(result, run, log)
+            agent_started = True
+            stop = await self._drain(result, run, log, lost)
             await log.close()
             latest = await self.stores.runs.get(job.owner, job.run_id)
+            if latest.status.is_terminal:  # the reader reaped it meanwhile
+                return latest.status
             nxt = decide_next(
                 stop=stop,
+                cancel_requested=latest.cancel_requested,
                 answered=result.final_output is not None,
                 pending_input=latest.pending_input,
                 hops=latest.hops,
                 max_hops=self.settings.max_hops,
             )
             if isinstance(nxt, Finish):
-                await finish(self.stores, latest, nxt)
+                await life.finish(latest, nxt)  # input that arrives meanwhile goes to the next run
                 return nxt.status
             await self._continue(latest, nxt, result)
             return RunStatus.RUNNING
         except Exception as ex:  # the viewer must see the failure
+            logger.exception("run %s: worker failed", run.run_id)
             await log.close()
-            await finish(
-                self.stores, run, Finish(RunStatus.FAILED, Failed(f"{type(ex).__name__}: {ex}"[:300]))
-            )
-            return RunStatus.FAILED
+            # record_hop moved this hop's input out of the run into the message; if the agent never
+            # started, nothing has read it, so it goes to the next run like any unread input.
+            carry = () if agent_started else job.new_input + job.new_turn
+            with contextlib.suppress(InvalidTransition):  # already ended elsewhere
+                await life.finish(
+                    run, Finish(RunStatus.FAILED, Failed(f"{type(ex).__name__}: {ex}"[:300])), carry=carry
+                )
+            return (await self.stores.runs.get(job.owner, job.run_id)).status
         finally:
             beat.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -138,26 +123,34 @@ class Worker:
             state.add_input([{"role": "user", "content": t} for t in job.new_input])
         return Runner.run_streamed(self.agent, state, conversation_id=conversation_id)
 
-    async def _drain(self, result: RunResultStreaming, run: Run, log: _LogWriter) -> StopReason | None:
+    async def _drain(
+        self, result: RunResultStreaming, run: Run, log: _LogWriter, lost: asyncio.Event
+    ) -> StopReason | None:
         """Stream the agent into the run log. Cancel, input and budget are checked on a timer, not on
-        incoming events, so a stop takes effect during a long tool call too."""
+        incoming events, so a stop takes effect during a long tool call too. Checks go on after an
+        input or budget stop, so a cancel that follows still ends the run at once."""
         started = self.clock()
         stop: StopReason | None = None
 
         async def control() -> None:
             nonlocal stop
-            while stop is None:
+            while stop is not StopReason.CANCEL:
                 await asyncio.sleep(self.settings.control_s)
+                if lost.is_set():
+                    result.cancel(mode="immediate")
+                    return
                 current = await self.stores.runs.get(run.owner, run.run_id)
-                stop = decide_stop(
+                now = decide_stop(
                     cancel_requested=current.cancel_requested,
                     has_pending_input=bool(current.pending_input),
                     elapsed_s=self.clock() - started,
                     budget_s=self.settings.run_budget_s,
                 )
-                if stop is StopReason.CANCEL:
+                if now is StopReason.CANCEL:
+                    stop = now
                     result.cancel(mode="immediate")  # a user stop ends generation now
-                elif stop is not None:
+                elif stop is None and now is not None:
+                    stop = now
                     result.cancel(mode="after_turn")  # finish the turn, then checkpoint
 
         controller = asyncio.create_task(control())
@@ -177,26 +170,36 @@ class Worker:
                 run.owner, run.run_id, result.to_state(), run.checkpoint_version
             )
             await self.stores.runs.record_hop(run, nxt.hop, len(nxt.new_input), version)
-            job = WorkerJob("continue", run.run_id, run.owner, new_input=nxt.new_input)
+            job = WorkerJob("continue", run.run_id, run.owner, hop=nxt.hop, new_input=nxt.new_input)
         else:
             await self.stores.runs.record_hop(run, nxt.hop, len(nxt.texts), None)
-            job = WorkerJob("continue", run.run_id, run.owner, new_turn=nxt.texts)
+            job = WorkerJob("continue", run.run_id, run.owner, hop=nxt.hop, new_turn=nxt.texts)
         await self.stores.log.append(run.run_id, [continued_event(nxt)])
-        await self.invoke(job)
+        await self.lifecycle.enqueue_hop(job)
 
-    async def _heartbeat(self, run_id: RunId) -> None:
+    async def _heartbeat(self, run_id: RunId, lost: asyncio.Event) -> None:
+        """take() stamped the first beat. A failed write is retried on the next beat: the reader
+        waits stale_s, several beats, before it calls a worker lost."""
         while True:
-            await self.stores.runs.heartbeat(run_id)
             await asyncio.sleep(self.settings.heartbeat_s)
+            try:
+                alive = await self.stores.runs.heartbeat(run_id)
+            except Exception:
+                logger.warning("run %s: heartbeat write failed, retrying", run_id, exc_info=True)
+                continue
+            if not alive:
+                lost.set()
+                return
 
 
 class _LogWriter:
     """Buffers events and appends them to the run log every flush_s on a timer, so an event is
     visible within flush_s even when the agent then goes quiet (a long tool call). close() stops
-    the timer by signal, never by cancelling a write in progress, and flushes what is left."""
+    the timer by signal, never by cancelling a write in progress, and flushes what is left. A closed
+    log (the run was ended elsewhere) drops the rest and sets `lost`."""
 
-    def __init__(self, log: RunLog, run_id: RunId, flush_s: float) -> None:
-        self._log, self._run_id, self._flush_s = log, run_id, flush_s
+    def __init__(self, log: RunLog, run_id: RunId, flush_s: float, lost: asyncio.Event) -> None:
+        self._log, self._run_id, self._flush_s, self._lost = log, run_id, flush_s, lost
         self._buffer: list[Event] = []
         self._closing = asyncio.Event()
         self._task = asyncio.create_task(self._loop())
@@ -213,4 +216,8 @@ class _LogWriter:
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._closing.wait(), timeout=self._flush_s)
             batch, self._buffer = self._buffer, []
-            await self._log.append(self._run_id, batch)
+            try:
+                await self._log.append(self._run_id, batch)
+            except LogClosed:
+                self._lost.set()
+                return
