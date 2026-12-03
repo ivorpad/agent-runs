@@ -31,20 +31,29 @@ Source: [`docs/architecture.drawio`](docs/architecture.drawio), built from `docs
 
 ## Architecture
 
+```mermaid
+flowchart TB
+  browser([Browser]) -->|POST run, GET stream SSE| alb[ALB]
+  subgraph aws [AWS]
+    subgraph vpc [VPC]
+      alb -->|HTTPS| vpce[execute-api VPC endpoint]
+    end
+    vpce --> apigw[API Gateway REST<br/>private, STREAM]
+    apigw -->|streaming invoke| api[API function<br/>start, stream, cancel]
+    api -->|SendMessage, 429 when full| queue[[SQS runs queue]]
+    queue -->|event source, max concurrency| worker[LLM worker function<br/>Agents SDK, reserved concurrency]
+    worker -->|continue, next hop| queue
+    queue -.->|redrive after 5 failed receives| dlq[[SQS DLQ]]
+    worker -->|append events, checkpoints, action items| ddb[(DynamoDB<br/>runs, run log, chats; TTL 7 days)]
+    api -->|create run, claim chat, tail run log| ddb
+    api -->|GetSecretValue| sm[Secrets Manager<br/>OpenAI key]
+    worker -->|GetSecretValue| sm
+  end
+  worker -->|Runner.run_streamed| openai([OpenAI API<br/>conversation_id])
+  api -->|conversations.create, first message| openai
 ```
-browser ─► ALB ─► execute-api VPC endpoint ─► API Gateway REST (private, STREAM) ─► API function
 
-API function ── SendMessage (429 when full) ──► SQS runs queue ── event source, max concurrency ──► LLM worker function
-                                                 │   ▲                                                       │
-                                                 │   └───────────────── continue (next hop) ─────────────────┤
-                                                 └─► SQS DLQ (after 5 failed receives)                       │
-                                                                                                             │
-API function ◄── tail run log (run_id, seq) ── DynamoDB ◄── append events, checkpoints, action items ────────┘
-API function ── create run, claim chat ──► DynamoDB (runs, chats, run log; TTL 7 days)
-API function, LLM worker ── GetSecretValue ──► Secrets Manager (OpenAI key)
-API function ── conversations.create (first message) ──► OpenAI API ◄── Runner.run_streamed ── LLM worker
-OpenAI keeps the conversation history (conversation_id). DynamoDB keeps run state and the run log.
-```
+OpenAI keeps the conversation history (`conversation_id`). DynamoDB keeps run state and the run log.
 
 - **Run log**: every agent event is appended to DynamoDB under (`run_id`, `seq`). The API function streams by tailing it, so the run never depends on the viewer's connection. A refresh reconnects with `?after=<last seq>`, the last sequence number it saw. Resume from the middle **verified**: `?after=5` returned events 6, 7, 8 and onward.
 - **Conversation**: one OpenAI `conversation_id` per chat, stored on the chat item. The app does not store history. **verified**: a second run on the same id remembered the first.
