@@ -1,10 +1,14 @@
-"""Live verification through ALB -> execute-api VPC endpoint -> private REST API (STREAM) -> Lambda."""
-import json, sys, threading, time, urllib.error, urllib.request, uuid
+"""Live verification through ALB -> execute-api VPC endpoint -> private REST API (STREAM) -> Lambda.
+The HTTP client contract lives in service/client.py."""
+import json, sys, threading, time, uuid
 import boto3
 
 R = "eu-west-2"
 out = {o["OutputKey"]: o["OutputValue"] for o in json.load(open("service/outputs.json"))}
-BASE, API_ID = f"http://{out['AlbDns']}/prod", out["ApiId"]
+sys.path.insert(0, "service")
+from client import Client  # noqa: E402
+
+_client = Client.from_env()
 results, lock = {}, threading.Lock()
 _tl = threading.local()  # each check runs as its own owner: one owner may have only MAX_ACTIVE_RUNS live runs
 
@@ -14,51 +18,12 @@ def me():
 
 
 def req(method, path, owner=..., body=None, timeout=30):
-    owner = me() if owner is ... else owner
-    h = {"x-apigw-api-id": API_ID, "Content-Type": "application/json"}
-    if owner:
-        h["x-owner"] = owner
-    r = urllib.request.Request(BASE + path, method=method, headers=h, data=json.dumps(body).encode() if body is not None else None)
-    try:
-        with urllib.request.urlopen(r, timeout=timeout) as resp:
-            return resp.status, json.loads(resp.read() or b"{}")
-    except urllib.error.HTTPError as e:
-        return e.code, json.loads(e.read() or b"{}")
+    return _client.req(method, path, me() if owner is ... else owner, body, timeout)
 
 
 def stream(run_id, owner=..., after=0, on_event=None):
-    owner = me() if owner is ... else owner
-    """The client contract (README Step 2): stream; on `idle`, poll status until the run has new
-    events or has ended, then stream again from the last id. Returns (lines with arrival times,
-    events from the log). Idle frames stay in lines; prints nothing."""
-    t0, lines, events = time.time(), [], []
-    while True:
-        r = urllib.request.Request(f"{BASE}/api/runs/{run_id}/stream?after={after}",
-                                   headers={"x-apigw-api-id": API_ID, "x-owner": owner})
-        idle = None
-        with urllib.request.urlopen(r, timeout=900) as resp:
-            for raw in resp:
-                s = raw.decode().rstrip("\n")
-                if not s:
-                    continue
-                lines.append((round(time.time() - t0, 2), s))
-                if s.startswith("id: "):
-                    after = int(s[4:])
-                elif s.startswith("data: "):
-                    e = json.loads(s[6:])
-                    if e["type"] == "idle":
-                        idle = e
-                        continue
-                    events.append(e)
-                    if on_event:
-                        on_event(e)
-        if idle is None:
-            return lines, events
-        while True:
-            _, st = req("GET", f"/api/runs/{run_id}", owner=owner)
-            if st["last_seq"] > after or st["status"] in ("completed", "cancelled", "failed"):
-                break
-            time.sleep(idle["poll_after_ms"] / 1000)
+    """The client contract, from service/client.py: (lines with arrival times, events)."""
+    return _client.stream(run_id, me() if owner is ... else owner, after, on_event)
 
 
 def text_of(events):
