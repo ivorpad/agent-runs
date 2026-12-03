@@ -2,7 +2,7 @@
 
 For an agent implementing a production chat agent on AWS. Every rule says where it comes from:
 
-- **verified**: run on 2026-12-02 against real AWS (eu-west-2) or the OpenAI API (`gpt-6-luna`, openai-agents 0.26.2), on a single-file build of this design that dispatched the worker with Lambda async invoke. The test stacks are deleted. The `src/agent_runs/` package with SQS passes the same scenarios offline (`tests/`, ScriptedModel instead of OpenAI, moto instead of DynamoDB, in-process instead of Lambda) and has not run on AWS, so AWS-only behaviour (Lambda container reuse, the Web Adapter, API Gateway streaming, the SQS event source mapping) is verified on that build only.
+- **verified**: run on 2026-12-02 against real AWS (eu-west-2) or the OpenAI API (`gpt-6-luna`, openai-agents 0.26.2), on a single-file build of this design that dispatched the worker with Lambda async invoke. The test stacks are deleted. The `src/agent_runs/` package with SQS passes the same scenarios offline (`tests/`, ScriptedModel instead of OpenAI, moto instead of DynamoDB, in-process instead of Lambda) and has not run on AWS, so AWS-only behaviour (Lambda container reuse, the Web Adapter, API Gateway streaming) is verified on that build. The package with SQS was deployed with `scripts/deploy.sh` on 2026-12-03: a run through the ALB, the queue and the worker function called a tool and streamed its answer, and a stream dropped before the first token reattached and replayed the whole answer. `service/verify.py` has not run against it yet.
 - **waf**: a best practice from the [AWS Well-Architected Framework](https://docs.aws.amazon.com/wellarchitected/latest/framework/) or its lenses; see [Citations](#citations).
 - **docs**: AWS or OpenAI documentation.
 - **(inferred)**: a design decision from this work, not tested.
@@ -27,16 +27,22 @@ Source: [`docs/architecture.drawio`](docs/architecture.drawio), built from `docs
 | Set up alarms, logs, tracing and recovery | [Step 7](#step-7-operations) |
 | Check the design against AWS Well-Architected and the Generative AI Lens | [Well-Architected review](#well-architected-review) |
 | Find the reference code | [Files](#files) |
+| Deploy, try the demo chat, destroy | [Development](#development) |
 
 ## Architecture
 
 ```
-browser ─► ALB ─► API Gateway REST (private, STREAM) ─► API function ──SendMessage──► SQS runs queue ──event source (max concurrency)──► LLM worker (Agents SDK)
-                                                        │  ▲                                    ▲  │ redrive (1 receive)          │  │
-                                                        │  │                                    │  └──► SQS DLQ                    │  │
-                                                        │  │                                    └──────── continue (next hop) ──────┘  │
-                                                        │  └── tail run log (run_id, seq) ◄──────────────────────── append events ─────┘
-                                                        └── run / chat / checkpoint / action items ─► DynamoDB
+browser ─► ALB ─► execute-api VPC endpoint ─► API Gateway REST (private, STREAM) ─► API function
+
+API function ── SendMessage (429 when full) ──► SQS runs queue ── event source, max concurrency ──► LLM worker function
+                                                 │   ▲                                                       │
+                                                 │   └───────────────── continue (next hop) ─────────────────┤
+                                                 └─► SQS DLQ (after 5 failed receives)                       │
+                                                                                                             │
+API function ◄── tail run log (run_id, seq) ── DynamoDB ◄── append events, checkpoints, action items ────────┘
+API function ── create run, claim chat ──► DynamoDB (runs, chats, run log; TTL 7 days)
+API function, LLM worker ── GetSecretValue ──► Secrets Manager (OpenAI key)
+API function ── conversations.create (first message) ──► OpenAI API ◄── Runner.run_streamed ── LLM worker
 OpenAI keeps the conversation history (conversation_id). DynamoDB keeps run state and the run log.
 ```
 
@@ -58,7 +64,7 @@ The worker reads the runs queue through an SQS event source mapping, runs the ag
 7. **Heartbeat**: a separate task writes `heartbeat_at` on the run meta item every 10 s. The stream reader checks every 5 s; when the run is `running` and the heartbeat is older than `STALE_S`, it marks the run `failed` (conditional on the heartbeat it read, so one reader wins) and appends `error: worker lost`. **verified**: a worker killed with `os._exit` 5 s in produced that error after 29.5–34.5 s with `STALE_S=30`. Without it, a killed worker leaves the run `running` and the viewer gets pings forever. A failed heartbeat write is logged and retried on the next beat, because `STALE_S` spans several beats; letting one throttled write end the heartbeat would get a live worker reported lost and let a second run start on the chat while the first still writes (tested offline). The heartbeat write is conditional on `running`: once the run was ended elsewhere, the worker stops the agent at once, and the run log refuses any event after the terminal one (`LogClosed`).
 8. **Queue the work in SQS, not with Lambda async invoke.** The API function sends `kind=start` with `SendMessage`; an event source mapping with `BatchSize: 1` and `ScalingConfig.MaximumConcurrency` delivers it to `POST /events`. Size `MaximumConcurrency` from your OpenAI rate limit: the runs that can stream tokens at once without 429s. [GENREL01-BP01](https://docs.aws.amazon.com/wellarchitected/latest/generative-ai-lens/genrel01-bp01.html) (waf): "implement request buffering using a message queue service, which can help smooth out irregular traffic patterns and avoid overwhelming the model endpoints". **verified** (`experiments/queue-vs-async/`, one run of 20 fake 30 s runs, at most 2 workers, ideal 300 s): SQS with `MaximumConcurrency: 2` finished all 20 at 382 s, longest wait 347 s; async invoke with reserved concurrency 2 finished at 1176 s, longest wait 1143 s, with workers idle between retries. Lambda backs off throttled async events "from 1 second after the first attempt to a maximum of 5 minutes" (docs), and `MaximumRetryAttempts: 0` does not stop those retries (all 20 async runs started eventually).
 9. **Never rerun an agent from the queue.** The guarantee comes from the run, not the queue: every message carries the hop it is for, and `take` is a conditional write on `status = queued AND hops = <hop>`. A duplicate, a late copy of an earlier hop's message, or a redelivery after a crash finds nothing to take and returns. Checking the status alone is not enough: a run is `queued` again between hops, so a late duplicate of the start message would take it, re-ask the original question and lose the steering input (tested offline, `test_f1_*`). The redrive policy is `maxReceiveCount: 5` with a visibility timeout of six times the function timeout. SQS docs: "we don't recommend setting the number of maximum receives to 1 for a dead-letter queue", because SQS can mark a message delivered "although the consumer has never received it"; with 1, such a run would go to the DLQ without ever running. Lambda's docs recommend at least 5. [Serverless Lens, Failure management](https://docs.aws.amazon.com/wellarchitected/latest/serverless-applications-lens/failure-management.html) (waf): "Use a dead-letter queue mechanism to retain, investigate, and retry failed transactions." Only a message that crashes every worker (a poison message) reaches the DLQ. Tested offline; `service/verify.py` checks it on AWS.
-10. **Shed load instead of queueing a long wait.** `POST /runs` returns 429 with `Retry-After: 5` when the queue holds `MAX_QUEUED` messages or more (`ApproximateNumberOfMessages`). [GENOPS02-BP03](https://docs.aws.amazon.com/wellarchitected/latest/generative-ai-lens/genops02-bp03.html) (waf, risk High): "rate limit and throttle managed inference". Pick `MAX_QUEUED` near `MaximumConcurrency × MAX_QUEUE_S / typical run seconds`, so an admitted run usually starts before it times out (inferred).
+10. **Shed load instead of queueing a long wait.** `POST /api/chats/{chat_id}/runs` returns 429 with `Retry-After: 5` when the queue holds `MAX_QUEUED` messages or more (`ApproximateNumberOfMessages`). [GENOPS02-BP03](https://docs.aws.amazon.com/wellarchitected/latest/generative-ai-lens/genops02-bp03.html) (waf, risk High): "rate limit and throttle managed inference". Pick `MAX_QUEUED` near `MaximumConcurrency × MAX_QUEUE_S / typical run seconds`, so an admitted run usually starts before it times out (inferred).
 11. **Judge each wait by its own limit** (`Run.stalled`). A new run still queued after `MAX_QUEUE_S` (60 s) fails with `not started`; a continuation gets `MAX_HOP_WAIT_S` (300 s), because its viewer already has part of the answer and continuations share the queue with new runs (no priority in SQS); a running worker that stops beating for `STALE_S` fails with `worker lost`. The chat lease covers all of it: `RUN_BUDGET_S × (MAX_HOPS + 1) + MAX_QUEUE_S + MAX_HOPS × MAX_HOP_WAIT_S`. One limit for every wait does not work: with only `STALE_S`, a run whose worker is merely throttled is reported `worker lost` after 45 s, and the worker that starts later hits `failed -> running` (tested offline, fake clock). The reader is not the only place that judges: a new message on a chat held by a stalled run, and input to a stalled run, reap it first. Otherwise, with nobody streaming, a dead worker would keep the chat locked for the whole lease (3000 s with the defaults).
 12. **Every way a run ends goes through `Lifecycle.finish`.** It ends the run and removes its pending input in one conditional write, hands that input to a new run on the same chat (the terminal event carries `next_run_id`, and the chat passes straight to the new run), frees the chat, then writes the terminal event, which closes the log. So input accepted with 202 is never dropped: not when the run fails, not when it hits `MAX_HOPS` (an answered run then ends `done`, an unanswered one `error`), not when the worker died, and not when a continuation's worker fails before the agent starts (that hop's input lives only in the queue message, so `finish` carries it). The worker function sets `AWS_LWA_ERROR_STATUS_CODES: "500-599"`: the Web Adapter otherwise reports every HTTP status as a successful invocation ("This feature is disabled by default", adapter README), and SQS deletes the message of a successful one, so an error before `take` would never be retried. If `SendMessage` fails after a run was created, the run ends `error: could not queue the run` and frees the chat, so the retry gets 202 instead of 409 for the whole lease. Each case is pinned in `tests/test_guarantees.py` or `tests/test_service.py`.
 
@@ -144,7 +150,7 @@ Done when: a chat past the compaction threshold keeps answering, and an early fa
    - **`x-apigw-api-id: <api id>` header on every request.** This is what was **verified**: with the ALB idle timeout at its 60 s default, pings arrived at 17.9, 33.0, 48.1, 63.2, 78.4 and 93.4 s across a 90 s quiet tool call, and the run answered. The ALB forwards the header but cannot add it, so the client must send it: a `fetch`-based client (the AI SDK transport takes custom headers) can; a plain `EventSource` cannot. Without it, expect 403.
    - **A private custom domain name mapped to the API**, so the hostname identifies it and browsers need no extra header (docs, AWS re:Post). **Not verified.**
 
-   Ask whoever runs your ALB which of the two it uses before relying on this step. The test ALB used an HTTP listener limited to one IP; production terminates TLS on the ALB.
+   CloudFormation does not expose the endpoint's IPs, so `scripts/deploy.sh` registers them after each deploy; until then the ALB answers 503 (**verified**). Ask whoever runs your ALB which of the two it uses before relying on this step. The test ALB used an HTTP listener limited to one IP; production terminates TLS on the ALB.
 6. After a new deployment, `{"message":"Missing Authentication Token"}` for a few seconds means the route is not live yet (**verified**).
 7. Rate limits: [REL05-BP02](https://docs.aws.amazon.com/wellarchitected/latest/framework/rel05-bp02.html) (waf), throttle requests. Stage throttling rejects excess with HTTP 429; usage plans add per-client limits (docs).
 
@@ -166,35 +172,36 @@ The [Serverless Applications Lens, Metrics and alerts](https://docs.aws.amazon.c
 1. Model metrics: [GENOPS02-BP02](https://docs.aws.amazon.com/wellarchitected/latest/generative-ai-lens/genops02-bp02.html) (waf) asks for "real-time visibility into the performance of your foundation models". Track tokens, latency and the share of runs ending in `error`, from a log metric filter on the worker's terminal event (inferred).
 2. Tracing: [GENOPS03-BP02](https://docs.aws.amazon.com/wellarchitected/latest/generative-ai-lens/genops03-bp02.html) (waf) and [REL06-BP07](https://docs.aws.amazon.com/wellarchitected/latest/framework/rel06-bp07.html) (waf): "You trace requests across every component, from client to compute to storage." Leave the Agents SDK's tracing on in production; the scripts here turn it off only for tests.
 3. Logs: one structured line per run event (run started, terminal status, action claimed or uncertain), carrying `run_id` and owner. Keep message text and tool arguments out of logs (inferred).
-4. Least privilege: [GENSEC05-BP01](https://docs.aws.amazon.com/wellarchitected/latest/generative-ai-lens/gensec05-bp01.html) (waf) aims to "limit and constrain agents from assuming excessive autonomy". Use custom IAM policies scoped to the table, the secret and the worker function, as `service/template.yaml` does.
+4. Least privilege: [GENSEC05-BP01](https://docs.aws.amazon.com/wellarchitected/latest/generative-ai-lens/gensec05-bp01.html) (waf) aims to "limit and constrain agents from assuming excessive autonomy". `service/template.yaml` scopes one custom role to the table, the secret, the queues and the log groups, and both functions share it. Give each function its own role: the API function also needs the secret, because it creates the chat's OpenAI conversation.
 5. **Size the account's Lambda concurrency for viewers, not runs.** Each open stream holds one API execution for its whole life (up to `max_stream_s`, 840 s, then the client reconnects), polling DynamoDB even while nothing arrives. Lambda docs: "By default, Lambda provides your account with a total concurrency limit of 1,000 concurrent executions across all Event Functions in an AWS Region." The worker's reserved concurrency comes out of that pool too, so roughly `1,000 − WorkerConcurrency` viewers fill it, after which every API call, starting a run included, is throttled. Before a load test with thousands of users, request a quota increase and alarm on `ConcurrentExecutions` against the quota. You pay for every open second of a stream (inferred from Lambda duration billing). If that cost or limit is not acceptable, the alternative is a push channel (WebSocket or AppSync), which this design excludes.
 
 Done when: each alarm above exists, has an alert destination, and fires in a staging test.
 
 ## Well-Architected review
 
-Checked on 2026-12-02 against the [AWS Well-Architected Framework](https://docs.aws.amazon.com/wellarchitected/latest/framework/) and its [Generative AI Lens](https://docs.aws.amazon.com/wellarchitected/latest/generative-ai-lens/). Only practices that bear on this design are listed. Risk is the level each page states for not following the practice. Status: **met** (verified here), **partial**, or **gap**.
+Checked on 2026-12-02 and again on 2026-12-03 (all 261 framework practices plus the 51 Generative AI Lens practices, each read in full) against the [AWS Well-Architected Framework](https://docs.aws.amazon.com/wellarchitected/latest/framework/) and its [Generative AI Lens](https://docs.aws.amazon.com/wellarchitected/latest/generative-ai-lens/). Only practices that bear on this design are listed. The 2026-12-03 pass found no Critical risk and two High ones: no alarms anywhere (REL06-BP03) and no backups of the table (REL09-BP01). Risk is the level each page states for not following the practice. Status: **met** (verified here), **partial**, or **gap**.
 
 | Practice | Risk | Status | This design |
 |---|---|---|---|
 | [GENSUS01-BP01](https://docs.aws.amazon.com/wellarchitected/latest/generative-ai-lens/gensus01-bp01.html) serverless and auto scaling | Medium | met | Lambda, on-demand DynamoDB, nothing idle |
 | [REL05-BP06](https://docs.aws.amazon.com/wellarchitected/latest/framework/rel05-bp06.html) stateless components | n/a | met | all run and chat state in DynamoDB; any instance serves any request |
-| [REL06-BP03](https://docs.aws.amazon.com/wellarchitected/latest/framework/rel06-bp03.html) | Send notifications with real-time processing and alarming | Framework |
-| [REL06-BP07](https://docs.aws.amazon.com/wellarchitected/latest/framework/rel06-bp07.html) | Monitor end-to-end tracing of requests through your system | Framework |
 | [REL04-BP02](https://docs.aws.amazon.com/wellarchitected/latest/framework/rel04-bp02.html) loosely coupled dependencies | n/a | met | SQS runs queue plus run log; the viewer never holds the agent |
 | [REL04-BP04](https://docs.aws.amazon.com/wellarchitected/latest/framework/rel04-bp04.html) idempotent mutating operations | n/a | met | `once` (ablation: 1 refund instead of 2), conditional creates, chat lease |
-| [GENOPS04-BP01](https://docs.aws.amazon.com/wellarchitected/latest/generative-ai-lens/genops04-bp01.html) IaC for the lifecycle | High | partial | `service/template.yaml`; no CI/CD pipeline |
+| [GENOPS04-BP01](https://docs.aws.amazon.com/wellarchitected/latest/generative-ai-lens/genops04-bp01.html) IaC for the lifecycle | High | partial | `service/template.yaml` and `scripts/deploy.sh`; CI tests but does not deploy |
 | [GENREL03-BP02](https://docs.aws.amazon.com/wellarchitected/latest/generative-ai-lens/genrel03-bp02.html) timeouts on agentic workflows | High | partial | run budget, `MAX_HOPS`, heartbeat (verified); tools have no `timeout=` yet |
 | [GENCOST05-BP01](https://docs.aws.amazon.com/wellarchitected/latest/generative-ai-lens/gencost05-bp01.html) stopping conditions | High | partial | `max_turns` (SDK default 10), budget, `MAX_HOPS`; no token cap per run |
-| [GENREL03-BP01](https://docs.aws.amazon.com/wellarchitected/latest/generative-ai-lens/genrel03-bp01.html) recover gracefully | Medium | met | terminal `error` event, dead-worker detection, DLQ (all verified) |
+| [GENREL03-BP01](https://docs.aws.amazon.com/wellarchitected/latest/generative-ai-lens/genrel03-bp01.html) recover gracefully | Medium | met | terminal `error` event and dead-worker detection (verified); redelivery and DLQ (tested offline) |
 | [REL05-BP02](https://docs.aws.amazon.com/wellarchitected/latest/framework/rel05-bp02.html) throttle requests | n/a | partial | stage throttling 20 rps / 40 burst; no per-user limits (usage plans or your auth layer) |
 | [REL05-BP03](https://docs.aws.amazon.com/wellarchitected/latest/framework/rel05-bp03.html) control and limit retries | n/a | **gap** | the page wants "exponential backoff with jitter and a maximum attempt or elapsed-time limit"; `CONVERSATION_RETRY` uses a fixed 3 s delay without jitter (max 5 attempts is there) |
 | [REL05-BP05](https://docs.aws.amazon.com/wellarchitected/latest/framework/rel05-bp05.html) set client timeouts | n/a | **gap** | the OpenAI client keeps its default read timeout of 600 s; the page warns that framework defaults "are often infinite or far higher than your service needs" |
 | [GENCOST03-BP02](https://docs.aws.amazon.com/wellarchitected/latest/generative-ai-lens/gencost03-bp02.html) control response length | Medium | **gap** | no `max_tokens` in `ModelSettings` |
+| [REL06-BP03](https://docs.aws.amazon.com/wellarchitected/latest/framework/rel06-bp03.html) notifications and alarming | High | **gap** | no CloudWatch alarm or SNS topic in the template, so a filling DLQ or failing OpenAI calls reach nobody (Step 7 lists the alarms) |
+| [REL06-BP07](https://docs.aws.amazon.com/wellarchitected/latest/framework/rel06-bp07.html) end-to-end tracing | Medium | **gap** | no X-Ray on the functions or the stage |
+| [REL09-BP01](https://docs.aws.amazon.com/wellarchitected/latest/framework/rel09-bp01.html) back up data | High | **gap** | the table has no point-in-time recovery and no deletion protection; it holds the action ledger that stops side effects repeating |
 | [GENOPS02-BP01](https://docs.aws.amazon.com/wellarchitected/latest/generative-ai-lens/genops02-bp01.html), [GENOPS02-BP02](https://docs.aws.amazon.com/wellarchitected/latest/generative-ai-lens/genops02-bp02.html) monitor all layers and model metrics | High | **gap** | no alarms or dashboards (Step 7 describes them) |
 | [GENOPS03-BP02](https://docs.aws.amazon.com/wellarchitected/latest/generative-ai-lens/genops03-bp02.html) tracing for agents | High | partial | the SDK's tracing stays on in `service/`; not wired to CloudWatch or X-Ray |
 | [GENSEC02-BP01](https://docs.aws.amazon.com/wellarchitected/latest/generative-ai-lens/gensec02-bp01.html) guardrails on responses | High | **gap** | no output guardrails (the SDK has input and output guardrails) |
-| [GENSEC04-BP02](https://docs.aws.amazon.com/wellarchitected/latest/generative-ai-lens/gensec04-bp02.html) sanitize and validate user input | High | **gap** | `q` goes to the model unchecked (no length limit, no injection screening) |
+| [GENSEC04-BP02](https://docs.aws.amazon.com/wellarchitected/latest/generative-ai-lens/gensec04-bp02.html) sanitize and validate user input | High | **gap** | `q` and steering input are capped at 20,000 characters, with no injection screening or input guardrail |
 | [GENSEC05-BP01](https://docs.aws.amazon.com/wellarchitected/latest/generative-ai-lens/gensec05-bp01.html) least privilege for agents | High | partial | approval for mutating tools, `once`; tools run with the Lambda role's permissions |
 | [GENSEC01-BP02](https://docs.aws.amazon.com/wellarchitected/latest/generative-ai-lens/gensec01-bp02.html) private network to the model | High | gap by choice | OpenAI is reached over the public internet; a private path needs a provider that offers one (for example Bedrock with PrivateLink) |
 | [GENSEC01-BP04](https://docs.aws.amazon.com/wellarchitected/latest/generative-ai-lens/gensec01-bp04.html) monitor model access | High | **gap** | no OpenAI usage auditing |
@@ -253,6 +260,9 @@ Every Well-Architected practice and page cited in this guide, with its official 
 | [REL05-BP03](https://docs.aws.amazon.com/wellarchitected/latest/framework/rel05-bp03.html) | Control and limit retry calls | Framework |
 | [REL05-BP05](https://docs.aws.amazon.com/wellarchitected/latest/framework/rel05-bp05.html) | Set client timeouts | Framework |
 | [REL05-BP06](https://docs.aws.amazon.com/wellarchitected/latest/framework/rel05-bp06.html) | Make systems stateless where possible | Framework |
+| [REL06-BP03](https://docs.aws.amazon.com/wellarchitected/latest/framework/rel06-bp03.html) | Send notifications with real-time processing and alarming | Framework |
+| [REL06-BP07](https://docs.aws.amazon.com/wellarchitected/latest/framework/rel06-bp07.html) | Monitor end-to-end tracing of requests through your system | Framework |
+| [REL09-BP01](https://docs.aws.amazon.com/wellarchitected/latest/framework/rel09-bp01.html) | Identify and back up all data that needs to be backed up, or reproduce the data from sources | Framework |
 | [COST05-BP05](https://docs.aws.amazon.com/wellarchitected/latest/framework/cost05-bp05.html) | Select components for business-value-driven cost optimization | Framework |
 | [SUS02](https://docs.aws.amazon.com/wellarchitected/latest/framework/sus02.html) | Optimize resource provisioning | Framework |
 | [SUS02-BP01](https://docs.aws.amazon.com/wellarchitected/latest/framework/sus02-bp01.html) | Implement elasticity for variable workloads | Framework |
@@ -281,13 +291,13 @@ The package is split by bounded context. Each context owns its model and its Dyn
 
 | Other paths | What | Status |
 |---|---|---|
-| `tests/` | 41 tests: one file per context, `test_application.py`, `test_architecture.py` (import rules), `test_service.py` (offline pin: HTTP + worker + ScriptedModel) | passing |
+| `tests/` | 69 tests: one file per context, `test_application.py`, `test_architecture.py` (import rules), `test_service.py` (offline pin: HTTP + worker + ScriptedModel), `test_guarantees.py` (duplicates, crashes, cancel, hop limit), `test_template.py` (deploy settings) | passing |
 | `scripts/build_lambda.sh` | Builds the Lambda zip (arm64, Python 3.13) | run |
 | `scripts/deploy.sh` | Deploys or updates the stack: build, upload, secret, `cloudformation deploy`, code push, ALB target registration; safe to rerun | run on 2026-12-03 |
 | `scripts/destroy.sh` | Deletes the stack plus the two things it does not own (the secret, with no recovery window, and the code bucket) and checks all three are gone | not run yet |
 | `demo/` | Chat UI for a deployed stack: the Vite + AI SDK `useChat` app and a local BFF that maps run events to the AI SDK stream format; see `demo/README.md` | run on AWS 2026-12-03 |
-| `service/template.yaml` | CloudFormation: VPC, ALB, execute-api VPC endpoint, private REST API (`STREAM`, throttling 20 rps / 40 burst), the API function and the worker function (reserved concurrency `WorkerConcurrency`), SQS runs queue with event source mapping (`MaximumConcurrency` `WorkerConcurrency`) and redrive DLQ (`MaxReceiveCount` 5), DynamoDB with TTL, least-privilege role. Alarms are not in it | the async-invoke build was deployed and deleted; this template passes `validate-template` and `tests/test_template.py`, not deployed |
-| `service/verify.py` | Live checks through the ALB; `python service/verify.py [test names]` | 6 of 6 passing on the async-invoke build; not yet run on the SQS build. A run through the ALB, SQS and the worker (tool call, streamed answer, resume after a dropped stream) worked on 2026-12-03 |
+| `service/template.yaml` | CloudFormation: VPC, ALB, execute-api VPC endpoint, private REST API (`STREAM`, throttling 20 rps / 40 burst), the API function and the worker function (reserved concurrency `WorkerConcurrency`), SQS runs queue with event source mapping (`MaximumConcurrency` `WorkerConcurrency`) and redrive DLQ (`MaxReceiveCount` 5), DynamoDB with TTL, one custom IAM role shared by both functions. Alarms are not in it | deployed with `scripts/deploy.sh` on 2026-12-03 |
+| `service/verify.py` | Live checks through the ALB; `python service/verify.py [test names]` | 6 of 6 passing on the async-invoke build; not yet run on the SQS build |
 | `service/stream_test.sh` | curl that starts a run and prints each SSE line with its arrival time; set `API_HOST`, `API_ID`, `OWNER` | for your network |
 | `experiments/queue-vs-async/` | Throttled async invoke vs SQS event source mapping, same fake 30 s run: `template.yaml`, `run.py`, `result.txt` | verified (one run, stack deleted) |
 | `experiments/ablation/` | Crash ablation for once-only actions on real Lambda | verified on the async-invoke build |
@@ -300,6 +310,7 @@ Requires [uv](https://docs.astral.sh/uv/) and Python 3.13 (the Lambda runtime).
 ```bash
 uv sync                          # creates .venv from uv.lock, dev tools included
 uv run ruff check src tests
+uv run ruff format --check src tests
 uv run mypy                      # strict
 uv run pytest                    # offline: moto + ScriptedModel, no AWS or OpenAI calls
 scripts/build_lambda.sh          # build/fn.zip for the Lambda (arm64)
@@ -307,6 +318,13 @@ OPENAI_KEY_CMD='vault get OPENAI_API_KEY' scripts/deploy.sh   # test stack in eu
 scripts/destroy.sh               # stack, secret and code bucket
 ```
 
+The demo chat UI (`demo/`) runs against a deployed stack:
+
+```bash
+uv run python demo/bff.py                  # :8766
+cd demo/web && bun install && bun run dev  # http://localhost:5174
+```
+
 `deploy.sh` covers two steps the template cannot. It registers the execute-api VPC endpoint's IPs in the ALB target group, because CloudFormation does not expose them; without it the ALB answers 503. It strips whitespace from the OpenAI key before storing it: a trailing newline (which `vault get` prints) makes every OpenAI call fail with `APIConnectionError: Connection error.`
 
-CI (`.github/workflows/ci.yml`) runs the same three checks on every push and pull request. Secrets stay out of the repository: `.env` is ignored, the Lambda reads the OpenAI key from Secrets Manager, and the live scripts read `OPENAI_API_KEY` from the environment.
+CI (`.github/workflows/ci.yml`) runs the same four checks on every push and pull request. Secrets stay out of the repository: `.env` is ignored, the Lambda reads the OpenAI key from Secrets Manager, and the live scripts read `OPENAI_API_KEY` from the environment.
