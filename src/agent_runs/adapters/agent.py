@@ -13,14 +13,14 @@ from openai.types.responses import ResponseTextDeltaEvent
 
 from agent_runs.run_log.events import Event, TextDelta, ToolCalled, ToolOutput
 
-_BUSY = "Another process is currently operating on this conversation"
+BUSY = "Another process is currently operating on this conversation"
 
 
 def _busy_policy(ctx: RetryPolicyContext) -> RetryDecision:
     """OpenAI rejects a request on a conversation another request is still using (HTTP 400, nothing
     processed), so that error alone is safe to retry. A timed-out request may already have added a
     turn to the conversation, so timeouts are not retried."""
-    if _BUSY in (ctx.normalized.message or str(ctx.error)):
+    if BUSY in (ctx.normalized.message or str(ctx.error)):
         return RetryDecision(retry=True, delay=3.0, reason="conversation busy")
     return RetryDecision(retry=False)
 

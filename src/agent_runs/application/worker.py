@@ -10,7 +10,7 @@ import asyncio
 import contextlib
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -46,6 +46,9 @@ class Worker:
     settings: Settings
     invoke: Invoker
     clock: Callable[[], float] = time.monotonic
+    # Closes function calls a dead worker left unanswered in the conversation (adapters.conversations).
+    # None in tests whose model keeps no conversation.
+    close_orphan_calls: Callable[[str], Awaitable[list[str]]] | None = None
 
     @property
     def lifecycle(self) -> Lifecycle:
@@ -74,6 +77,11 @@ class Worker:
         agent_started = False
         try:
             chat = await self.stores.chats.get(job.owner, run.chat_id)
+            fresh_turn = job.kind == "start" or bool(job.new_turn)  # a checkpoint resumes its own state
+            if fresh_turn and self.close_orphan_calls:
+                closed = await self.close_orphan_calls(str(chat.conversation_id))
+                if closed:
+                    logger.warning("run %s: closed interrupted tool calls %s", run.run_id, closed)
             result = await self._start(job, run, str(chat.conversation_id))
             agent_started = True
             stop = await self._drain(result, run, log, lost)

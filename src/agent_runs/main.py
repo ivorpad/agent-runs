@@ -16,6 +16,7 @@ from agents import set_default_openai_client
 from openai import AsyncOpenAI
 
 from agent_runs.adapters.agent import build_agent
+from agent_runs.adapters.conversations import closer
 from agent_runs.adapters.http import create_app, create_worker_app
 from agent_runs.application.stores import Stores
 from agent_runs.application.worker import Worker, WorkerJob
@@ -43,16 +44,25 @@ async def new_conversation() -> ConversationId:
     return ConversationId((await _openai.conversations.create()).id)
 
 
-worker = Worker(stores=stores, agent=build_agent(), settings=settings, invoke=enqueue)
+worker = Worker(
+    stores=stores, agent=build_agent(), settings=settings, invoke=enqueue, close_orphan_calls=closer(_openai)
+)
 
 
 async def handle_job(payload: Mapping[str, Any]) -> Mapping[str, Any]:
     if settings.test_hooks and payload.get("kind") == "test_poison":
         os._exit(1)  # a crash the queue's redrive policy must move to the DLQ
     job = WorkerJob.from_payload(payload)
-    if settings.test_hooks and job.crash_after_s and job.kind == "start":
-        asyncio.get_running_loop().call_later(job.crash_after_s, os._exit, 1)  # killed-worker test
-    status = await worker.run(job)
+    crash = None
+    if settings.test_hooks and job.crash_after_s and job.kind == "start":  # killed-worker test
+        crash = asyncio.get_running_loop().call_later(job.crash_after_s, os._exit, 1)
+    try:
+        status = await worker.run(job)
+    finally:
+        # Only the delivery that runs the agent dies: a redelivery returns at once (take refuses it)
+        # and must not take down the other runs in this process 3 s later.
+        if crash:
+            crash.cancel()
     return {"run_id": job.run_id, "status": status.value}
 
 

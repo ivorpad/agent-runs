@@ -55,6 +55,7 @@ class Harness:
     tasks: list[asyncio.Task[RunStatus]] = field(default_factory=list)
     drop_jobs: bool = False  # simulate a job that waits in the queue and never reaches a worker
     kill_after_s: float | None = None  # simulate a worker killed mid-run
+    repaired: list[str] = field(default_factory=list)  # conversations the worker checked for orphan calls
     client: httpx.AsyncClient = field(init=False)
     worker_client: httpx.AsyncClient = field(init=False)  # the worker function's app (POST /events)
 
@@ -69,7 +70,13 @@ class Harness:
 
     @property
     def worker(self) -> Worker:
-        return Worker(self.stores, build_agent(self.model), self.settings, self.invoke)
+        return Worker(
+            self.stores, build_agent(self.model), self.settings, self.invoke, close_orphan_calls=self.repair
+        )
+
+    async def repair(self, conversation_id: str) -> list[str]:
+        self.repaired.append(conversation_id)
+        return []
 
     async def start(self, chat: str, q: str, owner: str = "alice") -> httpx.Response:
         return await self.client.post(f"/api/chats/{chat}/runs", json={"q": q}, headers={"x-owner": owner})
@@ -467,3 +474,20 @@ async def test_events_reads_the_log_as_json_for_a_viewer_without_a_stream(h: Har
     assert [e["type"] for e in later.json()["events"]] == ["done"]
     other = await h.client.get(f"/api/runs/{rid}/events", headers={"x-owner": "bob"})
     assert other.status_code == 403
+
+
+async def test_a_new_turn_repairs_the_conversation_and_a_resumed_hop_does_not(h: Harness) -> None:
+    """A dead worker can leave a function call with no output in the chat's conversation; every run that
+    starts a turn on it closes such calls first. A hop that resumes a checkpoint carries its own state."""
+    h.settings = replace(FAST, run_budget_s=0.1)
+    h.model.extend(
+        [slow(1), [assistant_message("A1 shipped Monday.")], [assistant_message("B7 ships tomorrow.")]]
+    )
+    rid = (await h.start("chat-1", "where is my order?")).json()["run_id"]
+    events = await h.stream(rid)
+    assert any(e["type"] == "continued" and e["why"] == "budget" for e in events)  # one resumed hop
+    await h.settle()
+    r = await h.client.post(f"/api/runs/{rid}/input", json={"text": "and B7?"}, headers={"x-owner": "alice"})
+    await h.stream(r.json()["run_id"])
+    conversation = h.model.calls[0].conversation_id
+    assert h.repaired == [conversation, conversation]  # the start and the new turn, not the resumed hop
