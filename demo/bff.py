@@ -59,6 +59,69 @@ def sse(chunk: dict[str, Any]) -> str:
     return f"data: {json.dumps(chunk)}\n\n"
 
 
+TERMINAL = ("completed", "cancelled", "failed")
+REFUSED = (429, 500, 502, 503, 504)  # stream function at its reserved concurrency, or throttled
+
+
+async def run_events(run_id: str) -> AsyncIterator[dict[str, Any] | None]:
+    """One run's log events in order, up to its terminal event, from wherever they can be read
+    (README Step 2). None is a keep-alive for the browser.
+
+    - stream: SSE from the stream function, until a terminal event or `idle`;
+    - idle: the run went quiet, so poll its status until it has new events or ended, then stream;
+    - refused: the stream function is full, so read the same log as JSON and try again shortly.
+    """
+    after = 0
+    while True:
+        idle_ms: int | None = None
+        try:
+            async with client.stream("GET", f"/api/runs/{run_id}/stream", params={"after": after}) as r:
+                if r.status_code in REFUSED:
+                    await r.aread()
+                    body = (await client.get(f"/api/runs/{run_id}/events", params={"after": after})).json()
+                    for e in body["events"]:
+                        after = e["seq"]
+                        yield e
+                        if e["type"] in ("done", "error", "cancelled"):
+                            return
+                    yield None
+                    await asyncio.sleep(1)
+                    continue
+                if r.status_code != 200:
+                    raise RuntimeError(f"stream HTTP {r.status_code}: {(await r.aread()).decode()[:200]}")
+                buf = ""
+                async for piece in r.aiter_text():
+                    buf += piece
+                    while "\n\n" in buf:
+                        frame, buf = buf.split("\n\n", 1)
+                        data = None
+                        for line in frame.split("\n"):
+                            if line.startswith("id: "):
+                                after = int(line[4:])
+                            elif line.startswith("data: "):
+                                data = json.loads(line[6:])
+                        if data is None:
+                            yield None
+                        elif data["type"] == "idle":
+                            idle_ms = data["poll_after_ms"]
+                        else:
+                            yield data
+                            if data["type"] in ("done", "error", "cancelled"):
+                                return
+        except httpx.HTTPError:
+            await asyncio.sleep(1)  # dropped connection: reconnect after the last seq
+            continue
+        while idle_ms is not None:
+            yield None
+            await asyncio.sleep(idle_ms / 1000)
+            try:
+                s = (await client.get(f"/api/runs/{run_id}")).json()
+            except httpx.HTTPError:
+                continue
+            if s["last_seq"] > after or s["status"] in TERMINAL:
+                idle_ms = None
+
+
 async def ui_stream(chat_id: str, run_id: str) -> AsyncIterator[str]:
     """Replay a run from seq 0 as one assistant message, following next_run_id to the run that took
     over unread input. Tool calls show as a reasoning part; everything else is text."""
@@ -77,76 +140,53 @@ async def ui_stream(chat_id: str, run_id: str) -> AsyncIterator[str]:
             out.append(sse({"type": f"{kind}-start", "id": open_part[1]}))
         return out
 
-    current, after = run_id, 0
-    while True:
+    current: str | None = run_id
+    while current is not None:
+        nxt = None
         try:
-            async with client.stream("GET", f"/api/runs/{current}/stream", params={"after": after}) as r:
-                if r.status_code != 200:
-                    body = (await r.aread()).decode()[:200]
-                    yield sse({"type": "error", "errorText": f"stream HTTP {r.status_code}: {body}"})
-                    update(chat_id, active_run_id=None)
-                    return
-                buf = ""
-                async for piece in r.aiter_text():
-                    buf += piece
-                    while "\n\n" in buf:
-                        frame, buf = buf.split("\n\n", 1)
-                        data = None
-                        for line in frame.split("\n"):
-                            if line.startswith("id: "):
-                                after = int(line[4:])
-                            elif line.startswith("data: "):
-                                data = json.loads(line[6:])
-                        if data is None:
-                            yield ": ping\n\n"
-                            continue
-                        kind = data["type"]
-                        if kind == "text":
-                            for c in switch("text"):
-                                yield c
-                            text += data["delta"]
-                            yield sse({"type": "text-delta", "id": open_part[1], "delta": data["delta"]})
-                        elif kind in ("tool_called", "tool_output", "continued"):
-                            for c in switch("reasoning"):
-                                yield c
-                            label = {
-                                "tool_called": f"tool call: {data.get('detail')}",
-                                "tool_output": f"tool output: {data.get('detail')}",
-                                "continued": f"new invocation ({data.get('why')}, hop {data.get('hop')})",
-                            }[kind]
-                            yield sse({"type": "reasoning-delta", "id": open_part[1], "delta": label + "\n"})
-                        else:  # done | error | cancelled
-                            nxt = data.get("next_run_id")
-                            if kind == "cancelled":
-                                for c in switch("text"):
-                                    yield c
-                                yield sse(
-                                    {"type": "text-delta", "id": open_part[1], "delta": "\n\n_(stopped)_"}
-                                )
-                                text += "\n\n_(stopped)_"
-                            if nxt:
-                                current, after = nxt, 0
-                                update(chat_id, active_run_id=nxt)
-                                break
-                            for c in switch(None):
-                                yield c
-                            if kind == "error":
-                                yield sse({"type": "error", "errorText": data.get("message", "run failed")})
-                            else:
-                                yield sse({"type": "finish"})
-                            msg = {
-                                "id": run_id,
-                                "role": "assistant",
-                                "parts": [{"type": "text", "text": text}],
-                            }
-                            update(chat_id, active_run_id=None, messages=chat_of(chat_id)["messages"] + [msg])
-                            yield "data: [DONE]\n\n"
-                            return
-                    else:
-                        continue
-                    break  # followed next_run_id: open the new run's stream
-        except httpx.HTTPError:
-            await asyncio.sleep(1)  # dropped connection: reconnect after the last seq
+            async for data in run_events(current):
+                if data is None:
+                    yield ": ping\n\n"
+                    continue
+                kind = data["type"]
+                if kind == "text":
+                    for c in switch("text"):
+                        yield c
+                    text += data["delta"]
+                    yield sse({"type": "text-delta", "id": open_part[1], "delta": data["delta"]})
+                elif kind in ("tool_called", "tool_output", "continued"):
+                    for c in switch("reasoning"):
+                        yield c
+                    label = {
+                        "tool_called": f"tool call: {data.get('detail')}",
+                        "tool_output": f"tool output: {data.get('detail')}",
+                        "continued": f"new invocation ({data.get('why')}, hop {data.get('hop')})",
+                    }[kind]
+                    yield sse({"type": "reasoning-delta", "id": open_part[1], "delta": label + "\n"})
+                else:  # done | error | cancelled
+                    nxt = data.get("next_run_id")
+                    if kind == "cancelled":
+                        for c in switch("text"):
+                            yield c
+                        yield sse({"type": "text-delta", "id": open_part[1], "delta": "\n\n_(stopped)_"})
+                        text += "\n\n_(stopped)_"
+                    if not nxt:
+                        for c in switch(None):
+                            yield c
+                        if kind == "error":
+                            yield sse({"type": "error", "errorText": data.get("message", "run failed")})
+                        else:
+                            yield sse({"type": "finish"})
+        except RuntimeError as e:
+            yield sse({"type": "error", "errorText": str(e)})
+            update(chat_id, active_run_id=None)
+            return
+        if nxt:
+            update(chat_id, active_run_id=nxt)
+        current = nxt
+    msg = {"id": run_id, "role": "assistant", "parts": [{"type": "text", "text": text}]}
+    update(chat_id, active_run_id=None, messages=chat_of(chat_id)["messages"] + [msg])
+    yield "data: [DONE]\n\n"
 
 
 @app.get("/api/chats")

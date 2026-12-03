@@ -188,3 +188,27 @@ async def test_input_for_an_ended_run_is_refused_not_dropped(stores: Stores) -> 
         await stores.runs.queue_input(U1, R1, "too late")
     with pytest.raises(Forbidden):
         await stores.runs.queue_input(U2, R1, "x")
+
+
+async def test_active_lists_an_owners_runs_until_they_end(stores: Stores) -> None:
+    """The per-owner cap counts through a sparse index: create adds the run, the same write that
+    ends it removes it, so a run can't stay counted after it ended, however it ended."""
+    r2, r3 = RunId("r2"), RunId("r3")
+    await stores.runs.create(U1, R1, C1, "q")
+    await stores.runs.create(U1, r2, ChatId("c2"), "q")
+    await stores.runs.create(U2, r3, ChatId("c3"), "q")
+    assert sorted(await stores.runs.active(U1)) == [R1, r2]
+    await stores.runs.take(U1, R1, 0)
+    assert sorted(await stores.runs.active(U1)) == [R1, r2]  # running still counts
+    await stores.runs.end(U1, R1, RunStatus.COMPLETED)
+    await stores.runs.end(U1, r2, RunStatus.CANCELLED, only_from=RunStatus.QUEUED)
+    assert await stores.runs.active(U1) == []
+    assert await stores.runs.active(U2) == [r3]
+
+
+async def test_log_reports_its_last_sequence_number(stores: Stores) -> None:
+    from agent_runs.run_log.events import TextDelta
+
+    assert await stores.log.last_seq(R1) == 0
+    await stores.log.append(R1, [TextDelta("a"), TextDelta("b")])
+    assert await stores.log.last_seq(R1) == 2

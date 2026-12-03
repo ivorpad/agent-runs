@@ -106,5 +106,10 @@ def from_wire(raw: str) -> Event:
             raise ValueError(f"unknown event type {other!r}")
 
 
+def idle_frame(poll_s: float) -> str:
+    """Ends a quiet stream. No `id:` line: it is not in the log, so the client's last id stays put."""
+    return f"data: {json.dumps({'type': 'idle', 'poll_after_ms': int(poll_s * 1000)})}\n\n"
+
+
 def sse_frame(seq: int, event: Event) -> str:
     return f"id: {seq}\ndata: {to_wire(event)}\n\n"

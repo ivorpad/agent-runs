@@ -13,11 +13,15 @@ Parameters:
   StaleS: {Type: String, Default: "45"}
   WorkerConcurrency: {Type: Number, Default: 10, MinValue: 2, MaxValue: 1000,
                       Description: "Most worker runs at once; size it from the OpenAI rate limit"}
-  MaxQueued: {Type: String, Default: "20", Description: "Queue depth at which new runs get 429"}
+  MaxActiveRuns: {Type: String, Default: "3", Description: "Live runs one owner may have; the next start gets 429. No global limit: runs wait in SQS"}
+  StreamConcurrency: {Type: Number, Default: 50, MinValue: 1,
+                      Description: "Reserved concurrency of the stream function: viewers watching a generating run at once"}
   QueueVisibilityS: {Type: Number, Default: 1800,
                      Description: "6x the worker timeout (Lambda SQS docs). A failed receive is retried after this"}
   MaxReceiveCount: {Type: Number, Default: 5, MinValue: 1,
                     Description: "Receives before the DLQ. AWS: at least 5, and not 1. A redelivery never reruns an agent: a worker takes a run only at the hop its message names"}
+  ApiRateLimit: {Type: Number, Default: 1000, Description: "Stage-wide requests per second (account default 10,000)"}
+  ApiBurstLimit: {Type: Number, Default: 2000}
   TestHooks: {Type: String, Default: "0", AllowedValues: ["0", "1"]}
 
 Resources:
@@ -95,8 +99,16 @@ Resources:
     Type: AWS::DynamoDB::Table
     Properties:
       BillingMode: PAY_PER_REQUEST
-      AttributeDefinitions: [{AttributeName: PK, AttributeType: S}, {AttributeName: SK, AttributeType: S}]
+      AttributeDefinitions:
+        - {AttributeName: PK, AttributeType: S}
+        - {AttributeName: SK, AttributeType: S}
+        - {AttributeName: active_owner, AttributeType: S}
       KeySchema: [{AttributeName: PK, KeyType: HASH}, {AttributeName: SK, KeyType: RANGE}]
+      # Sparse: only live runs carry active_owner, so a query lists one owner's live runs (admission).
+      GlobalSecondaryIndexes:
+        - IndexName: active
+          KeySchema: [{AttributeName: active_owner, KeyType: HASH}]
+          Projection: {ProjectionType: KEYS_ONLY}
       TimeToLiveSpecification: {AttributeName: expires_at, Enabled: true}
   WorkerDlq:
     Type: AWS::SQS::Queue
@@ -121,9 +133,10 @@ Resources:
             Statement:
               - {Effect: Allow, Action: [logs:CreateLogStream, logs:PutLogEvents],
                  Resource: [!Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-fn:*",
-                            !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-worker:*"]}
+                            !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-worker:*",
+                            !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-stream:*"]}
               - {Effect: Allow, Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:Query, dynamodb:BatchWriteItem],
-                 Resource: !GetAtt Table.Arn}
+                 Resource: [!GetAtt Table.Arn, !Sub "${Table.Arn}/index/active"]}
               - {Effect: Allow, Action: secretsmanager:GetSecretValue, Resource: !Ref OpenAISecretArn}
               - {Effect: Allow, Action: [sqs:SendMessage, sqs:GetQueueAttributes, sqs:ReceiveMessage, sqs:DeleteMessage],
                  Resource: !GetAtt RunsQueue.Arn}
@@ -150,7 +163,42 @@ Resources:
           PORT: "8080"
           TABLE: !Ref Table
           QUEUE_URL: !Ref RunsQueue
-          MAX_QUEUED: !Ref MaxQueued
+          MAX_ACTIVE_RUNS: !Ref MaxActiveRuns
+          OPENAI_SECRET: !Ref OpenAISecretName
+          RUN_BUDGET_S: !Ref RunBudgetS
+          STALE_S: !Ref StaleS
+          TEST_HOOKS: !Ref TestHooks
+          APP_ROLE: api
+  # Viewers get their own function: API Gateway sends GET /api/runs/{run_id}/stream here and
+  # everything else to Fn. A stream holds an instance only while its run generates (the reader ends
+  # it after IDLE_CLOSE_S quiet), and reserved concurrency means open streams can't take the
+  # concurrency that starting or cancelling a run needs. Past the reservation a viewer gets 429 from
+  # Lambda and falls back to status polling.
+  StreamLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-stream", RetentionInDays: 7}
+  StreamFn:
+    Type: AWS::Lambda::Function
+    DependsOn: StreamLogGroup
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-stream"
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: run.sh
+      MemorySize: 512
+      Timeout: 900  # above the reader's 840 s stream cap, so a stream ends itself instead of being killed
+      ReservedConcurrentExecutions: !Ref StreamConcurrency
+      Role: !GetAtt FnRole.Arn
+      Code: {S3Bucket: !Ref CodeBucket, S3Key: !Ref CodeKey}
+      Layers: [!Sub "arn:aws:lambda:${AWS::Region}:753240598075:layer:LambdaAdapterLayerArm64:25"]
+      Environment:
+        Variables:
+          AWS_LAMBDA_EXEC_WRAPPER: /opt/bootstrap
+          AWS_LWA_INVOKE_MODE: RESPONSE_STREAM
+          PORT: "8080"
+          TABLE: !Ref Table
+          QUEUE_URL: !Ref RunsQueue
+          MAX_ACTIVE_RUNS: !Ref MaxActiveRuns
           OPENAI_SECRET: !Ref OpenAISecretName
           RUN_BUDGET_S: !Ref RunBudgetS
           STALE_S: !Ref StaleS
@@ -182,7 +230,7 @@ Resources:
           PORT: "8080"
           TABLE: !Ref Table
           QUEUE_URL: !Ref RunsQueue
-          MAX_QUEUED: !Ref MaxQueued
+          MAX_ACTIVE_RUNS: !Ref MaxActiveRuns
           OPENAI_SECRET: !Ref OpenAISecretName
           RUN_BUDGET_S: !Ref RunBudgetS
           STALE_S: !Ref StaleS
@@ -213,7 +261,47 @@ Resources:
       Body:
         openapi: "3.0.1"
         info: {title: agent-runs, version: "1"}
+        # A greedy /{proxy+} skips every subtree that has an explicit sibling ("/{proxy+} refers to
+        # any resources under the root resource except for the /parent[/*] resources", API Gateway
+        # guide). The stream route makes /api explicit, so each level on its path needs its own
+        # catch-all to Fn. tests/test_template.py resolves every client route through these paths.
         paths:
+          /api/runs/{run_id}/stream:
+            get:
+              parameters: [{name: run_id, in: path, required: true, schema: {type: string}}]
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                responseTransferMode: STREAM
+                timeoutInMillis: 900000
+                uri: !Sub "arn:aws:apigateway:${AWS::Region}:lambda:path/2021-11-15/functions/${StreamFn.Arn}/response-streaming-invocations"
+          /api/runs/{run_id}/{rest+}:
+            x-amazon-apigateway-any-method:
+              parameters: [{name: run_id, in: path, required: true, schema: {type: string}}, {name: rest, in: path, required: true, schema: {type: string}}]
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                responseTransferMode: STREAM
+                timeoutInMillis: 900000
+                uri: !Sub "arn:aws:apigateway:${AWS::Region}:lambda:path/2021-11-15/functions/${Fn.Arn}/response-streaming-invocations"
+          /api/runs/{run_id}:
+            x-amazon-apigateway-any-method:
+              parameters: [{name: run_id, in: path, required: true, schema: {type: string}}]
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                responseTransferMode: STREAM
+                timeoutInMillis: 900000
+                uri: !Sub "arn:aws:apigateway:${AWS::Region}:lambda:path/2021-11-15/functions/${Fn.Arn}/response-streaming-invocations"
+          /api/{rest+}:
+            x-amazon-apigateway-any-method:
+              parameters: [{name: rest, in: path, required: true, schema: {type: string}}]
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                responseTransferMode: STREAM
+                timeoutInMillis: 900000
+                uri: !Sub "arn:aws:apigateway:${AWS::Region}:lambda:path/2021-11-15/functions/${Fn.Arn}/response-streaming-invocations"
           /{proxy+}:
             x-amazon-apigateway-any-method:
               parameters: [{name: proxy, in: path, required: true, schema: {type: string}}]
@@ -232,7 +320,9 @@ Resources:
       RestApiId: !Ref Api
       DeploymentId: !Ref ApiDeployment
       StageName: prod
-      MethodSettings: [{ResourcePath: "/*", HttpMethod: "*", ThrottlingRateLimit: 20, ThrottlingBurstLimit: 40}]
+      # Idle viewers poll GET /api/runs/{id} every IDLE_POLL_S, so this stage-wide limit must cover
+      # them as well as starts; a low value here is a global shed by another name.
+      MethodSettings: [{ResourcePath: "/*", HttpMethod: "*", ThrottlingRateLimit: !Ref ApiRateLimit, ThrottlingBurstLimit: !Ref ApiBurstLimit}]
   ApiInvokePermission:
     Type: AWS::Lambda::Permission
     Properties:
@@ -240,6 +330,13 @@ Resources:
       Action: lambda:InvokeFunction
       Principal: apigateway.amazonaws.com
       SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${Api}/*"
+  StreamInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref StreamFn
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${Api}/*/GET/api/runs/*/stream"
 
 Outputs:
   AlbDns: {Value: !GetAtt Alb.DNSName}
@@ -253,3 +350,4 @@ Outputs:
   TableName: {Value: !Ref Table}
   FunctionName: {Value: !Ref Fn}
   WorkerFunctionName: {Value: !Ref WorkerFn}
+  StreamFunctionName: {Value: !Ref StreamFn}

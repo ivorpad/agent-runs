@@ -6,6 +6,8 @@
 # OPENAI_KEY_CMD prints the OpenAI key; it is read only when the secret does not exist yet, and
 # whitespace is stripped (a trailing newline in the key makes every OpenAI call fail with
 # "Connection error"). Extra CloudFormation parameters go in PARAMS, e.g. PARAMS="TestHooks=1".
+# A parameter set this way stays on the stack until set again: a later run without PARAMS keeps
+# it, not the template default (`cloudformation deploy` reuses existing values).
 #
 # Besides the stack, this creates two things the stack does not own: the secret
 # <stack>/openai and the code bucket <stack>-code-<account>. scripts/destroy.sh removes all three.
@@ -20,7 +22,7 @@ SECRET="$STACK/openai"
 IP=$(curl -s https://checkip.amazonaws.com | tr -d '[:space:]')
 
 scripts/build_lambda.sh >/dev/null
-aws s3api head-bucket --bucket "$BKT" 2>/dev/null ||
+aws s3api head-bucket --bucket "$BKT" >/dev/null 2>&1 ||
   aws s3api create-bucket --bucket "$BKT" --region "$R" --create-bucket-configuration "LocationConstraint=$R" >/dev/null
 aws s3 cp --quiet build/fn.zip "s3://$BKT/fn.zip"
 echo "code: s3://$BKT/fn.zip"
@@ -44,12 +46,30 @@ aws cloudformation describe-stacks --region "$R" --stack-name "$STACK" --query '
   --output json > service/outputs.json
 out() { python3 -c "import json,sys;print({o['OutputKey']:o['OutputValue'] for o in json.load(open('service/outputs.json'))}[sys.argv[1]])" "$1"; }
 
-# Code changes alone don't touch the template, so push the zip to both functions.
-for fn in "$(out FunctionName)" "$(out WorkerFunctionName)"; do
+# CloudFormation reports a new index done while DynamoDB still backfills it, and a query on it
+# then fails ("Cannot read from backfilling global secondary index"), which fails every start.
+# Wait for ACTIVE before pushing code that reads it.
+for _ in $(seq 1 120); do
+  # shellcheck disable=SC2016  # backticks are a JMESPath literal
+  pending=$(aws dynamodb describe-table --region "$R" --table-name "$(out TableName)" \
+    --query 'Table.GlobalSecondaryIndexes[?IndexStatus!=`ACTIVE`].IndexName' --output text)
+  [ -z "$pending" ] && break
+  echo "index $pending: backfilling"
+  sleep 15
+done
+[ -n "$pending" ] && { echo "index $pending not ACTIVE after 30 min" >&2; exit 1; }
+
+# Code changes alone don't touch the template, so push the zip to every function.
+for fn in "$(out FunctionName)" "$(out WorkerFunctionName)" "$(out StreamFunctionName)"; do
   aws lambda update-function-code --region "$R" --function-name "$fn" --s3-bucket "$BKT" --s3-key fn.zip \
     --query LastUpdateStatus --output text >/dev/null
   aws lambda wait function-updated --region "$R" --function-name "$fn"
 done
+
+# The Deployment resource doesn't change when only the API body does, so CloudFormation leaves
+# the stage on the old routes. Deploy the current body to the stage every time.
+aws apigateway create-deployment --region "$R" --rest-api-id "$(out ApiId)" --stage-name prod \
+  --description "deploy.sh" --query id --output text >/dev/null
 
 # The ALB reaches the private API through the execute-api VPC endpoint's IPs, which CloudFormation
 # does not expose, so register them here (README Step 3, item 5). Registering twice is a no-op.

@@ -2,8 +2,13 @@
 errors to status codes. No business rules here.
 
   POST /api/chats/{chat_id}/runs      start a run on a chat              -> 202 {run_id, chat_id}, 429 when
-                                                                            the worker queue is full
-  GET  /api/runs/{run_id}/stream      SSE tail of the run log (?after=N) -> 200 text/event-stream
+                                                                            the owner has MAX_ACTIVE_RUNS live
+  GET  /api/runs/{run_id}             status, reaps a stalled run        -> 200 {run_id, status, last_seq}
+  GET  /api/runs/{run_id}/events      the same log as JSON (?after=N)    -> 200 {status, events: [{seq, ...}]}
+                                      for a viewer the stream function refuses (reserved concurrency full)
+  GET  /api/runs/{run_id}/stream      SSE tail of the run log (?after=N) -> 200 text/event-stream; ends with
+                                      an `idle` frame after IDLE_CLOSE_S without events (poll status, then
+                                      stream again from the last id). Served by its own function on AWS.
   POST /api/runs/{run_id}/cancel      request cancel                     -> 202
   POST /api/runs/{run_id}/input       steer a live run, or answer an ended -> 202 {run_id, input: queued |
                                       one (starts the next run on its chat)          new_run}
@@ -29,6 +34,7 @@ from agent_runs.application.reader import tail
 from agent_runs.application.stores import Stores
 from agent_runs.application.worker_job import InvalidJob, Invoker
 from agent_runs.config import Settings
+from agent_runs.run_log.events import to_wire
 from agent_runs.runs.model import InvalidTransition
 from agent_runs.shared.errors import AlreadyExists, Conflict, DomainError, Forbidden, NotFound, Overloaded
 from agent_runs.shared.ids import ChatId, ConversationId, OwnerId, RunId
@@ -69,7 +75,6 @@ def create_app(
     stores: Stores,
     settings: Settings,
     invoke: Invoker,
-    queue_depth: Callable[[], Awaitable[int]],
     new_conversation: Callable[[], Awaitable[ConversationId]],
 ) -> FastAPI:
     app = FastAPI()
@@ -86,9 +91,7 @@ def create_app(
         return JSONResponse({"error": str(exc) or type(exc).__name__}, status_code=status, headers=headers)
 
     async def start(owner: OwnerId, chat: ChatId, q: str, crash: int | None = None) -> RunId:
-        return await life.start(
-            owner, chat, q, queue_depth=queue_depth, new_conversation=new_conversation, crash_after_s=crash
-        )
+        return await life.start(owner, chat, q, new_conversation=new_conversation, crash_after_s=crash)
 
     @app.post("/api/chats/{chat_id}/runs", status_code=202)
     async def start_run(chat_id: str, body: StartRun, x_owner: OwnerHeader = None) -> dict[str, str]:
@@ -115,6 +118,31 @@ def create_app(
             ended = await stores.runs.get(owner, RunId(run_id))
             new_id = await start(owner, ended.chat_id, body.text)
             return {"run_id": new_id, "chat_id": ended.chat_id, "input": "new_run"}
+
+    @app.get("/api/runs/{run_id}")
+    async def status(run_id: str, x_owner: OwnerHeader = None) -> dict[str, Any]:
+        """What a client polls while no stream is open: a run with nobody watching still gets
+        reaped here when it stalls."""
+        owner = _owner(x_owner)
+        run = await stores.runs.get(owner, RunId(run_id))
+        if not run.status.is_terminal and await life.reap(run):
+            run = await stores.runs.get(owner, RunId(run_id))
+        return {
+            "run_id": run_id,
+            "status": run.status.value,
+            "last_seq": await stores.log.last_seq(run.run_id),
+        }
+
+    @app.get("/api/runs/{run_id}/events")
+    async def events(
+        run_id: str, after: Annotated[int, Query(ge=0)] = 0, x_owner: OwnerHeader = None
+    ) -> dict[str, Any]:
+        run = await stores.runs.get(_owner(x_owner), RunId(run_id))
+        logged = await stores.log.read(run.run_id, after)
+        return {
+            "status": run.status.value,
+            "events": [{"seq": seq, **json.loads(to_wire(e))} for seq, e in logged],
+        }
 
     @app.get("/api/runs/{run_id}/stream")
     async def stream(

@@ -78,6 +78,12 @@ class RunLog:
         await asyncio.to_thread(write)
         return end
 
+    async def last_seq(self, run_id: RunId) -> int:
+        """The highest seq reserved so far (0 for an empty log). An event can be reserved a moment
+        before its item is readable, so a reader that sees a higher last_seq may need one more read."""
+        r = await call(self.table, "get_item", Key={"PK": f"run#{run_id}", "SK": "log"}, ConsistentRead=True)
+        return int(r.get("Item", {}).get("next_seq", 0))
+
     async def read(self, run_id: RunId, after: int) -> list[tuple[int, Event]]:
         """Events with seq > after, in order. Bounded at both ends: other items share the partition."""
         r = await call(

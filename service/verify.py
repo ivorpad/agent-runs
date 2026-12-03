@@ -6,9 +6,15 @@ R = "eu-west-2"
 out = {o["OutputKey"]: o["OutputValue"] for o in json.load(open("service/outputs.json"))}
 BASE, API_ID = f"http://{out['AlbDns']}/prod", out["ApiId"]
 results, lock = {}, threading.Lock()
+_tl = threading.local()  # each check runs as its own owner: one owner may have only MAX_ACTIVE_RUNS live runs
 
 
-def req(method, path, owner="alice", body=None, timeout=30):
+def me():
+    return getattr(_tl, "owner", "alice")
+
+
+def req(method, path, owner=..., body=None, timeout=30):
+    owner = me() if owner is ... else owner
     h = {"x-apigw-api-id": API_ID, "Content-Type": "application/json"}
     if owner:
         h["x-owner"] = owner
@@ -20,22 +26,39 @@ def req(method, path, owner="alice", body=None, timeout=30):
         return e.code, json.loads(e.read() or b"{}")
 
 
-def stream(run_id, owner="alice", after=0, on_event=None):
-    """Returns (lines with arrival times, events). Prints nothing."""
-    r = urllib.request.Request(f"{BASE}/api/runs/{run_id}/stream?after={after}",
-                               headers={"x-apigw-api-id": API_ID, "x-owner": owner})
+def stream(run_id, owner=..., after=0, on_event=None):
+    owner = me() if owner is ... else owner
+    """The client contract (README Step 2): stream; on `idle`, poll status until the run has new
+    events or has ended, then stream again from the last id. Returns (lines with arrival times,
+    events from the log). Idle frames stay in lines; prints nothing."""
     t0, lines, events = time.time(), [], []
-    with urllib.request.urlopen(r, timeout=900) as resp:
-        for raw in resp:
-            s = raw.decode().rstrip("\n")
-            if not s:
-                continue
-            lines.append((round(time.time() - t0, 2), s))
-            if s.startswith("data: "):
-                e = json.loads(s[6:]); events.append(e)
-                if on_event:
-                    on_event(e)
-    return lines, events
+    while True:
+        r = urllib.request.Request(f"{BASE}/api/runs/{run_id}/stream?after={after}",
+                                   headers={"x-apigw-api-id": API_ID, "x-owner": owner})
+        idle = None
+        with urllib.request.urlopen(r, timeout=900) as resp:
+            for raw in resp:
+                s = raw.decode().rstrip("\n")
+                if not s:
+                    continue
+                lines.append((round(time.time() - t0, 2), s))
+                if s.startswith("id: "):
+                    after = int(s[4:])
+                elif s.startswith("data: "):
+                    e = json.loads(s[6:])
+                    if e["type"] == "idle":
+                        idle = e
+                        continue
+                    events.append(e)
+                    if on_event:
+                        on_event(e)
+        if idle is None:
+            return lines, events
+        while True:
+            _, st = req("GET", f"/api/runs/{run_id}", owner=owner)
+            if st["last_seq"] > after or st["status"] in ("completed", "cancelled", "failed"):
+                break
+            time.sleep(idle["poll_after_ms"] / 1000)
 
 
 def text_of(events):
@@ -51,11 +74,11 @@ def t_alb_quiet_and_budget():
     chat = "c-" + uuid.uuid4().hex[:6]
     s, b = req("POST", f"/api/chats/{chat}/runs", body={"q": "Use slow_lookup for order A1 with seconds=90, then tell me in one sentence when it shipped."})
     lines, ev = stream(b["run_id"])
-    pings = [t for t, l in lines if l == ": ping"]
+    idles = [t for t, l in lines if l.startswith('data: {"type": "idle"')]
     kinds = [e["type"] for e in ev]
-    ok = s == 202 and ev[-1]["type"] == "done" and len(pings) >= 5 and "continued" in kinds and "monday" in text_of(ev).lower()
-    record("ALB hop, 90 s quiet tool, pings; budget continuation", ok,
-           f"pings at {pings}; events {[k for k in kinds if k != 'text']}; "
+    ok = s == 202 and ev[-1]["type"] == "done" and len(idles) >= 1 and "continued" in kinds and "monday" in text_of(ev).lower()
+    record("ALB hop, 90 s quiet tool ends the stream idle, resume; budget continuation", ok,
+           f"idle at {idles}; events {[k for k in kinds if k != 'text']}; "
            f"continued={[e for e in ev if e['type']=='continued']}; answer={text_of(ev)!r}")
 
 
@@ -92,11 +115,12 @@ def t_chat_lease_and_memory():
 def t_cancel():
     chat = "c-" + uuid.uuid4().hex[:6]
     _, b = req("POST", f"/api/chats/{chat}/runs", body={"q": "Write a 600-word story about a parcel's journey."})
-    fired, stamps = [], {}
+    fired, stamps, t0 = [], {}, time.time()
 
     def on(e):
         if e["type"] == "text" and not fired:
             stamps["sent"] = time.time()
+            stamps["first_text_s"] = round(stamps["sent"] - t0, 2)
             fired.append(req("POST", f"/api/runs/{b['run_id']}/cancel", body={})[0])
         if e["type"] == "cancelled":
             stamps["cancelled"] = time.time()
@@ -104,7 +128,8 @@ def t_cancel():
     latency = round(stamps.get("cancelled", 0) - stamps.get("sent", 0), 2)
     words = len(text_of(ev).split())
     ok = fired == [202] and ev[-1]["type"] == "cancelled" and words < 550 and latency < 3
-    record("cancel", ok, f"cancel http={fired}; cancel->cancelled event {latency}s; words before stop={words} of ~600")
+    record("cancel", ok, f"cancel http={fired}; first text {stamps.get('first_text_s')}s after start; "
+           f"cancel->cancelled event {latency}s; words before stop={words} of ~600")
 
 
 def t_steer_input():
@@ -153,6 +178,7 @@ threads = [threading.Thread(target=lambda f=f: (lambda: f())() if True else None
 
 
 def safe(f):
+    _tl.owner = f"{f.__name__}-{uuid.uuid4().hex[:4]}"
     try:
         f()
     except Exception as e:

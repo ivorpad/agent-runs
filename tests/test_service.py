@@ -7,6 +7,7 @@ in-process invoker stands in for SQS and its event source mapping.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass, field, replace
@@ -39,7 +40,9 @@ FAST = Settings(
     stale_s=2.5,
     max_queue_s=0.5,
     max_hop_wait_s=2.0,
-    max_queued=3,
+    max_active_runs=3,
+    idle_close_s=0.6,
+    idle_poll_s=0.05,
     stale_check_s=0.1,
 )
 
@@ -51,7 +54,6 @@ class Harness:
     settings: Settings
     tasks: list[asyncio.Task[RunStatus]] = field(default_factory=list)
     drop_jobs: bool = False  # simulate a job that waits in the queue and never reaches a worker
-    queued: int = 0  # what queue_depth reports
     kill_after_s: float | None = None  # simulate a worker killed mid-run
     client: httpx.AsyncClient = field(init=False)
     worker_client: httpx.AsyncClient = field(init=False)  # the worker function's app (POST /events)
@@ -72,10 +74,44 @@ class Harness:
     async def start(self, chat: str, q: str, owner: str = "alice") -> httpx.Response:
         return await self.client.post(f"/api/chats/{chat}/runs", json={"q": q}, headers={"x-owner": owner})
 
-    async def stream(self, run_id: str, owner: str = "alice", after: int = 0) -> list[dict[str, Any]]:
+    async def stream_once(
+        self, run_id: str, owner: str = "alice", after: int = 0
+    ) -> list[tuple[int | None, dict[str, Any]]]:
+        """One stream request: (seq, event) per frame; seq is None for frames outside the log (idle)."""
         r = await self.client.get(f"/api/runs/{run_id}/stream?after={after}", headers={"x-owner": owner})
         assert r.status_code == 200, r.text
-        return [json.loads(line[6:]) for line in r.text.splitlines() if line.startswith("data: ")]
+        frames: list[tuple[int | None, dict[str, Any]]] = []
+        for block in r.text.split("\n\n"):
+            seq = next((int(x[4:]) for x in block.splitlines() if x.startswith("id: ")), None)
+            data = next((x[6:] for x in block.splitlines() if x.startswith("data: ")), None)
+            if data is not None:
+                frames.append((seq, json.loads(data)))
+        return frames
+
+    async def status(self, run_id: str, owner: str = "alice") -> dict[str, Any]:
+        r = await self.client.get(f"/api/runs/{run_id}", headers={"x-owner": owner})
+        assert r.status_code == 200, r.text
+        body: dict[str, Any] = r.json()
+        return body
+
+    async def stream(self, run_id: str, owner: str = "alice", after: int = 0) -> list[dict[str, Any]]:
+        """What a client does (README Step 2): stream; on `idle`, poll the run's status until it has
+        new events or has ended, then stream again from the last seq. Returns the log's events."""
+        events: list[dict[str, Any]] = []
+        async with asyncio.timeout(15):
+            while True:
+                frames = await self.stream_once(run_id, owner, after)
+                for seq, event in frames:
+                    if seq is not None:
+                        after = seq
+                        events.append(event)
+                if not frames or frames[-1][1]["type"] != "idle":
+                    return events
+                while True:
+                    s = await self.status(run_id, owner)
+                    if s["last_seq"] > after or s["status"] in ("completed", "cancelled", "failed"):
+                        break
+                    await asyncio.sleep(frames[-1][1]["poll_after_ms"] / 1000)
 
     async def wait_for_event(self, run_id: str, kind: str) -> None:
         """Wait (max 5 s) until the run log holds an event of this kind."""
@@ -89,24 +125,34 @@ class Harness:
 
 @pytest.fixture
 async def h(stores: Stores) -> AsyncIterator[Harness]:
+    async with harness_for(stores, FAST) as harness:
+        yield harness
+
+
+@pytest.fixture
+async def patient(stores: Stores) -> AsyncIterator[Harness]:
+    """The h harness with a realistic queue limit: queued_at has whole-second resolution, so FAST's
+    0.5 s limit judges any queued run stalled at once."""
+    async with harness_for(stores, replace(FAST, max_queue_s=30)) as harness:
+        yield harness
+
+
+@contextlib.asynccontextmanager
+async def harness_for(stores: Stores, settings: Settings) -> AsyncIterator[Harness]:
     convs = iter(range(1000))
 
     async def new_conversation() -> ConversationId:
         return ConversationId(f"conv_{next(convs)}")
 
-    harness = Harness(stores, ScriptedModel(), FAST)
+    harness = Harness(stores, ScriptedModel(), settings)
 
     async def handle_job(p: Mapping[str, Any]) -> Mapping[str, Any]:
         return {"status": (await harness.worker.run(WorkerJob.from_payload(p))).value}
 
-    async def queue_depth() -> int:
-        return harness.queued
-
     app = create_app(
         stores=stores,
-        settings=FAST,
+        settings=settings,
         invoke=harness.invoke,
-        queue_depth=queue_depth,
         new_conversation=new_conversation,
     )
     worker_app = create_worker_app(handle_job)
@@ -234,12 +280,70 @@ async def test_run_that_never_leaves_the_queue_fails_as_not_started(h: Harness) 
     assert late is RunStatus.FAILED and await h.stores.log.read(RunId(rid), len(events)) == []
 
 
-async def test_full_queue_sheds_new_runs_with_429(h: Harness) -> None:
-    h.queued = FAST.max_queued
-    r = await h.start("chat-1", "q")
+async def test_a_deep_queue_never_refuses_a_new_run(h: Harness) -> None:
+    """No global shed: runs wait in SQS for a worker however many are queued."""
+    h.drop_jobs = True  # nothing reaches a worker
+    for i in range(3 * FAST.max_active_runs):
+        assert (await h.start(f"chat-{i}", "q", owner=f"user-{i}")).status_code == 202
+
+
+async def test_an_owner_at_the_active_run_cap_gets_429_and_nobody_else_does(patient: Harness) -> None:
+    h = patient
+    h.drop_jobs = True
+    for i in range(FAST.max_active_runs):
+        assert (await h.start(f"chat-{i}", "q")).status_code == 202
+    r = await h.start("chat-x", "q")
     assert (r.status_code, r.headers["retry-after"]) == (429, "5")
-    with pytest.raises(NotFound):  # shed before anything was written
-        await h.stores.chats.get(OwnerId("alice"), ChatId("chat-1"))
+    assert "active runs" in r.json()["error"]
+    with pytest.raises(NotFound):  # refused before anything was written
+        await h.stores.chats.get(OwnerId("alice"), ChatId("chat-x"))
+    assert (await h.start("chat-b", "q", owner="bob")).status_code == 202
+
+
+async def test_a_run_that_ends_frees_its_slot_at_once(patient: Harness) -> None:
+    h = patient
+    h.drop_jobs = True
+    rids = [(await h.start(f"chat-{i}", "q")).json()["run_id"] for i in range(FAST.max_active_runs)]
+    assert (await h.start("chat-x", "q")).status_code == 429
+    assert (
+        await h.client.post(f"/api/runs/{rids[0]}/cancel", headers={"x-owner": "alice"})
+    ).status_code == 202
+    assert (await h.start("chat-x", "q")).status_code == 202
+
+
+async def test_a_stalled_run_does_not_hold_a_slot(h: Harness) -> None:
+    """At the cap, the owner's runs are judged first: one that never started is reaped, not counted."""
+    h.drop_jobs = True
+    for i in range(FAST.max_active_runs):
+        assert (await h.start(f"chat-{i}", "q")).status_code == 202
+    await asyncio.sleep(FAST.max_queue_s + 0.2)  # none ever reached a worker
+    assert (await h.start("chat-x", "q")).status_code == 202
+
+
+async def test_a_quiet_stream_ends_idle_and_the_client_resumes_from_status(h: Harness) -> None:
+    """A stream holds a Lambda only while events flow: after IDLE_CLOSE_S without events it ends
+    with an `idle` frame (not in the log), and the run carries on without a viewer."""
+    h.model.extend([slow(2), [assistant_message("after the long tool")]])
+    rid = (await h.start("chat-1", "q")).json()["run_id"]
+    frames = await h.stream_once(rid)
+    assert frames[-1] == (None, {"type": "idle", "poll_after_ms": int(FAST.idle_poll_s * 1000)})
+    assert [e["type"] for _, e in frames[:-1]] == ["tool_called"]
+    assert (await h.status(rid))["status"] == "running"
+    events = await h.stream(rid, after=frames[-2][0] or 0)  # the client contract: poll, reattach
+    assert events[-1]["type"] == "done" and text(events) == "after the long tool"
+    assert "idle" not in [e.kind for _, e in await h.stores.log.read(RunId(rid), 0)]
+
+
+async def test_status_reports_progress_and_reaps_a_stalled_run(stores: Stores) -> None:
+    # 1.5 s: queued_at is whole seconds, so a fresh run is under 1 s + epsilon old, never stalled.
+    async with harness_for(stores, replace(FAST, max_queue_s=1.5)) as h:
+        h.drop_jobs = True
+        rid = (await h.start("chat-1", "q")).json()["run_id"]
+        assert await h.status(rid) == {"run_id": rid, "status": "queued", "last_seq": 0}
+        assert (await h.client.get(f"/api/runs/{rid}", headers={"x-owner": "bob"})).status_code == 403
+        await asyncio.sleep(1.6)
+        s = await h.status(rid)  # nobody streams: the status call ends it
+        assert (s["status"], s["last_seq"]) == ("failed", 1)
 
 
 async def test_duplicate_delivery_runs_the_agent_once(h: Harness) -> None:
@@ -344,3 +448,22 @@ async def test_continuation_that_fails_before_the_agent_hands_its_input_on(
     [nxt] = queue[1:]  # the steer went to the next run on the chat
     assert await h.worker.run(nxt) is RunStatus.COMPLETED
     assert any("Reply only BANANA." in json.dumps(c.input, default=str) for c in h.model.calls)
+
+
+async def test_events_reads_the_log_as_json_for_a_viewer_without_a_stream(h: Harness) -> None:
+    """A viewer the stream function refuses (its reserved concurrency is full) reads the same log
+    by polling: same seqs, same events, and status in the same answer."""
+    h.model.extend([[assistant_message("polled answer")]])
+    rid = (await h.start("chat-1", "q")).json()["run_id"]
+    await h.wait_for_event(rid, "done")
+    r = await h.client.get(f"/api/runs/{rid}/events?after=0", headers={"x-owner": "alice"})
+    body = r.json()
+    assert r.status_code == 200 and body["status"] == "completed"
+    assert [e["seq"] for e in body["events"]] == list(range(1, len(body["events"]) + 1))
+    assert text(body["events"]) == "polled answer" and body["events"][-1]["type"] == "done"
+    later = await h.client.get(
+        f"/api/runs/{rid}/events?after={body['events'][-2]['seq']}", headers={"x-owner": "alice"}
+    )
+    assert [e["type"] for e in later.json()["events"]] == ["done"]
+    other = await h.client.get(f"/api/runs/{rid}/events", headers={"x-owner": "bob"})
+    assert other.status_code == 403

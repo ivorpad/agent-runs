@@ -42,14 +42,14 @@ class Lifecycle:
         chat: ChatId,
         q: str,
         *,
-        queue_depth: Callable[[], Awaitable[int]],
         new_conversation: Callable[[], Awaitable[ConversationId]],
         crash_after_s: int | None = None,
     ) -> RunId:
-        """A new run from a user's message. 429 (Overloaded) when the queue is full; a chat held by a
-        stalled run is reaped first, so a dead worker never locks the chat until its lease ends."""
-        if await queue_depth() >= self.settings.max_queued:
-            raise Overloaded("too many runs waiting for a worker")
+        """A new run from a user's message. 429 (Overloaded) when the owner already has
+        max_active_runs live runs; there is no global limit, a busy service queues the run. A chat
+        held by a stalled run is reaped first, so a dead worker never locks the chat until its lease
+        ends."""
+        await self._admit(owner)
         try:
             await self.stores.chats.get(owner, chat)  # Forbidden for another owner's chat
         except NotFound:  # first message: one OpenAI conversation per chat, created once
@@ -66,6 +66,20 @@ class Lifecycle:
         await self.stores.runs.create(owner, run_id, chat, q)
         await self._enqueue(WorkerJob("start", run_id, owner, crash_after_s=crash_after_s), owner, run_id)
         return run_id
+
+    async def _admit(self, owner: OwnerId) -> None:
+        """Refuse a start past the owner's cap. The index read is cheap; only at the cap are the
+        runs judged one by one, so a run that ended or stalled (and is reaped here) frees its slot."""
+        ids = await self.stores.runs.active(owner)
+        if len(ids) < self.settings.max_active_runs:
+            return
+        live = 0
+        for run_id in ids:
+            with contextlib.suppress(NotFound):  # expired by TTL
+                if not await self.reap(await self.stores.runs.get(owner, run_id)):
+                    live += 1
+        if live >= self.settings.max_active_runs:
+            raise Overloaded(f"{live} active runs: send again once one has ended")
 
     async def enqueue_hop(self, job: WorkerJob) -> None:
         await self._enqueue(job, job.owner, job.run_id)

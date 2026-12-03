@@ -26,6 +26,14 @@ def table() -> Iterator[Any]:
             AttributeDefinitions=[
                 {"AttributeName": "PK", "AttributeType": "S"},
                 {"AttributeName": "SK", "AttributeType": "S"},
+                {"AttributeName": "active_owner", "AttributeType": "S"},
+            ],
+            GlobalSecondaryIndexes=[  # the same sparse index as service/template.yaml
+                {
+                    "IndexName": "active",
+                    "KeySchema": [{"AttributeName": "active_owner", "KeyType": "HASH"}],
+                    "Projection": {"ProjectionType": "KEYS_ONLY"},
+                }
             ],
         )
 

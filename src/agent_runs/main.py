@@ -39,14 +39,6 @@ async def enqueue(job: WorkerJob) -> None:
     )
 
 
-async def queue_depth() -> int:
-    """Messages waiting for a worker (approximate, as SQS reports it)."""
-    attrs = await asyncio.to_thread(
-        _sqs.get_queue_attributes, QueueUrl=settings.queue_url, AttributeNames=["ApproximateNumberOfMessages"]
-    )
-    return int(attrs["Attributes"]["ApproximateNumberOfMessages"])
-
-
 async def new_conversation() -> ConversationId:
     return ConversationId((await _openai.conversations.create()).id)
 
@@ -72,7 +64,6 @@ elif role == "api":
         stores=stores,
         settings=settings,
         invoke=enqueue,
-        queue_depth=queue_depth,
         new_conversation=new_conversation,
     )
 else:

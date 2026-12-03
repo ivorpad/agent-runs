@@ -1,7 +1,11 @@
 """Runs in DynamoDB. PK=run#<run_id>, SK=meta:
 
   owner_sub, chat_id, status, q, hops, queued_at, heartbeat_at, cancel_requested, pending_input,
-  ckpt_version, expires_at
+  ckpt_version, expires_at, active_owner
+
+active_owner is set while the run is live and removed by the write that ends it, so the sparse
+`active` index (KEYS_ONLY, hash key active_owner) lists exactly an owner's live runs. The index is
+eventually consistent: concurrent starts by one owner can briefly exceed the per-owner cap.
 
 Every rule is a conditional write: owner, the status machine (ALLOWED_FROM), the hop a worker may
 take, the stalled-run claim. Entering QUEUED stamps queued_at and entering RUNNING stamps
@@ -15,6 +19,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
 from agent_runs.infra.dynamo import call, cond_failed, get_item, owned
@@ -65,6 +70,7 @@ class RunRepository:
                     "hops": 0,
                     "queued_at": now,
                     "expires_at": now + self.ttl_s,
+                    "active_owner": owner,
                 },
                 ConditionExpression="attribute_not_exists(PK)",
             )
@@ -75,6 +81,13 @@ class RunRepository:
 
     async def get(self, owner: OwnerId, run_id: RunId) -> Run:
         return _parse(owned(await get_item(self.table, _key(run_id)), owner, run_id))
+
+    async def active(self, owner: OwnerId) -> list[RunId]:
+        """The owner's live runs (queued or running), from the sparse index. Eventually consistent."""
+        r = await call(
+            self.table, "query", IndexName="active", KeyConditionExpression=Key("active_owner").eq(owner)
+        )
+        return [RunId(str(it["PK"]).removeprefix("run#")) for it in r["Items"]]
 
     async def take(self, owner: OwnerId, run_id: RunId, hop: int) -> Run:
         """A worker takes a queued run for the hop its message names, unless a cancel came first.
@@ -119,7 +132,7 @@ class RunRepository:
                 self.table,
                 "update_item",
                 Key=_key(run_id),
-                UpdateExpression="SET #s = :new REMOVE pending_input",
+                UpdateExpression="SET #s = :new REMOVE pending_input, active_owner",
                 ConditionExpression=f"owner_sub = :o AND #s IN ({placeholders})",
                 ExpressionAttributeNames={"#s": "status"},
                 ExpressionAttributeValues={
@@ -238,7 +251,7 @@ class RunRepository:
                 self.table,
                 "update_item",
                 Key=_key(run.run_id),
-                UpdateExpression="SET #s = :f",
+                UpdateExpression="SET #s = :f REMOVE active_owner",
                 ConditionExpression=f"#s = :s AND queued_at = :q AND {hb_cond}",
                 ExpressionAttributeNames={"#s": "status"},
                 ExpressionAttributeValues=values,

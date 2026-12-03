@@ -1,8 +1,10 @@
 """Reader: tails one run's log as SSE frames for a viewer.
 
 Replays from `after`, then follows the run with adaptive polling until a terminal event, the
-viewer disconnects, or the stream cap. Ends a run that stalled: queued too long or its worker
-stopped beating (Run.stalled).
+viewer disconnects, IDLE_CLOSE_S pass without an event, or the stream cap. A stream holds a Lambda
+for its whole life, so it ends when the run goes quiet (queued, waiting on a slow tool) with an
+`idle` frame that is not in the log; the client polls GET /api/runs/{id} and streams again from
+its last id. Ends a run that stalled: queued too long or its worker stopped beating (Run.stalled).
 """
 
 from __future__ import annotations
@@ -13,7 +15,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 
 from agent_runs.application.lifecycle import Lifecycle
 from agent_runs.config import Settings
-from agent_runs.run_log.events import PING_FRAME, is_terminal, sse_frame
+from agent_runs.run_log.events import PING_FRAME, idle_frame, is_terminal, sse_frame
 from agent_runs.run_log.polling import poll_delay
 from agent_runs.runs.model import Run
 
@@ -32,6 +34,7 @@ async def tail(
     stores = life.stores
     cursor, started = after, clock()
     last_sent, last_stale_check = started, float("-inf")  # first heartbeat check on the first loop
+    last_event = started
     empty_streak = 0
     ended_quietly_since: float | None = None  # run is terminal and nothing new has arrived
     while clock() - started < settings.max_stream_s:
@@ -42,7 +45,7 @@ async def tail(
         for seq, event in events:
             cursor = seq
             yield sse_frame(seq, event)
-            last_sent = clock()
+            last_sent = last_event = clock()
             if is_terminal(event):
                 return
         if clock() - last_stale_check >= settings.stale_check_s:
@@ -56,6 +59,9 @@ async def tail(
                     return
                 ended_quietly_since = clock()
             await life.reap(current, now=clock())
+        if clock() - last_event >= settings.idle_close_s:
+            yield idle_frame(settings.idle_poll_s)
+            return
         if clock() - last_sent >= settings.ping_s:
             yield PING_FRAME
             last_sent = clock()

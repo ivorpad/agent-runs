@@ -59,14 +59,10 @@ async def custom(stores: Stores, settings: Settings, *, fail_enqueue: int = 0) -
     async def new_conversation() -> ConversationId:
         return ConversationId("conv_0")
 
-    async def queue_depth() -> int:
-        return harness.queued
-
     app = create_app(
         stores=stores,
         settings=settings,
         invoke=enqueue,
-        queue_depth=queue_depth,
         new_conversation=new_conversation,
     )
     transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
@@ -273,7 +269,6 @@ async def test_f5_any_client_can_run_its_queued_run_through_events(h: Harness) -
     h.model.extend([[assistant_message("jumped the queue")]])
     h.drop_jobs = True  # every worker slot is busy: the message waits behind the concurrency cap
     rid = (await h.start("chat-1", "q")).json()["run_id"]
-    h.queued = FAST.max_queued  # and the queue is at the shed limit
     r = await h.client.post(
         "/events", json=sqs_event({"kind": "start", "run_id": rid, "owner": "alice"})
     )  # no x-owner
