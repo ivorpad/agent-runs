@@ -27,3 +27,4 @@ demo/.state.json
 demo/web/node_modules/
 service/secret.arn
 .verify/
+.claude/skills/verify-agent-runs/
